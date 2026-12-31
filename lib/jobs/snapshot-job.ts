@@ -34,14 +34,6 @@ const defaultDeps: SnapshotJobDeps = {
         const { size } = await fsp.stat(localPath);
         const object = new FileObject();
         await object.createWithSize(size);
-        object.name = name;
-        // The BUCKET, not just the container. An object inside a container must carry its bucketId or the
-        // insert is refused outright -- the snapshot goes in through the same front door as everything else,
-        // and gets no exemptions for being important.
-        const { containerId, bucketId } = await database.getOrCreateContainerWithBucket(config.snapshotPath);
-        object.containerId = containerId;
-        object.bucketId = bucketId;
-        object.mime = 'application/gzip';
 
         // FileObject is a Duplex: pipeline drives it exactly as the HTTP PUT path does, backpressure and
         // all, and resolves once the object has emitted 'finish'.
@@ -50,6 +42,15 @@ const defaultDeps: SnapshotJobDeps = {
         // reserved on half a dozen disks, and a snapshot that fails every night would quietly fill the array
         // with the wreckage of snapshots that never were.
         try {
+            object.name = name;
+            // The BUCKET, not just the container. An object inside a container must carry its bucketId or the
+            // insert is refused outright -- the snapshot goes in through the same front door as everything else,
+            // and gets no exemptions for being important.
+            const { containerId, bucketId } = await database.getOrCreateContainerWithBucket(config.snapshotPath);
+            object.containerId = containerId;
+            object.bucketId = bucketId;
+            object.mime = 'application/gzip';
+
             await pipeline(createReadStream(localPath), object as unknown as NodeJS.WritableStream);
             await object.commit();
         }

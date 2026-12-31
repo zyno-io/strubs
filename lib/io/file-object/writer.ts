@@ -46,7 +46,12 @@ export class FileObjectWriter extends Base {
         this._configureStartState();
         await this._instantiateSlices();
 
-        await Promise.all(this._slices.map(slice => slice.create()));
+        // Let every create finish before reporting a failure. The caller aborts next, and a slice that is still
+        // being created then can't be cleaned up.
+        const results = await Promise.allSettled(this._slices.map(slice => slice.create()));
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure)
+            throw failure.reason;
     }
 
     async write(data: Buffer): Promise<void> {

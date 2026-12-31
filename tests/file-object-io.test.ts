@@ -260,6 +260,28 @@ describe('FileObjectWriter/Reader/Destroyer internals', () => {
             await expect(writer.write(Buffer.alloc(1))).rejects.toThrow('hash not initialized');
         });
 
+        it('waits for every slice to be created before reporting that one failed', async () => {
+            const slow = createDeferred();
+            const create = vi.spyOn(MockSlice.prototype, 'create').mockImplementation(async function (this: MockSlice) {
+                if (this.index === 0)
+                    throw new Error('create fail');
+                await slow.promise;
+            });
+            try {
+                const writer = new FileObjectWriter(createFileObjectStub({ size: 4 }));
+                let hasSettled = false;
+                const result = writer.prepare().finally(() => { hasSettled = true; });
+                result.catch(() => {});
+                await new Promise(resolve => setImmediate(resolve));
+                expect(hasSettled).toBe(false);
+                slow.resolve();
+                await expect(result).rejects.toThrow('create fail');
+            }
+            finally {
+                create.mockRestore();
+            }
+        });
+
         it('reports a failed slice write from finish without an unhandled rejection', async () => {
             const unhandled: unknown[] = [];
             const onUnhandled = (err: unknown): void => { unhandled.push(err); };

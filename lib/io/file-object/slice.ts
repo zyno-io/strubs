@@ -127,7 +127,7 @@ export class Slice {
 
             try {
                 ioShutdown.throwIfAborted();
-                await outputFh.write(writeBuf, 0, constants.FILE_HEADER_SIZE);
+                await this._writeFully(outputFh, writeBuf, constants.FILE_HEADER_SIZE);
             } catch (err) {
                 // Release priority hold on error to prevent deadlock
                 this._releasePriorityHold();
@@ -161,13 +161,21 @@ export class Slice {
             data.copy(writeBuf, constants.CHUNK_HEADER_SIZE, 0, dataLen);
             await hash(constants.CHUNK_HEADER_ALGO, writeBuf, constants.CHUNK_HEADER_SIZE, dataLen, writeBuf, 0);
             ioShutdown.throwIfAborted();
-            await this._outputFh.write(writeBuf, 0, chunkLen);
+            await this._writeFully(this._outputFh, writeBuf, chunkLen);
 
             this._size += chunkLen;
         }
         finally {
             this._isPerformingIO = false;
         }
+    }
+
+    // A disk that fills up partway through a write reports fewer bytes, not an error. Unchecked, the slice would
+    // be committed as good with data missing.
+    private async _writeFully(outputFh: FileHandle, buffer: Buffer, length: number): Promise<void> {
+        const { bytesWritten } = await outputFh.write(buffer, 0, length);
+        if (bytesWritten !== length)
+            throw this._decorateError(new Error(`short write on slice: ${bytesWritten}/${length}`), 'EIO');
     }
 
     isAvailable(): boolean {

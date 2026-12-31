@@ -656,6 +656,32 @@ describe('HttpServer integration', () => {
             await expectStillStoring();
         });
 
+        it.each([
+            ['the slice header', 1],
+            ['the last chunk', 2]
+        ])('refuses the upload when a full disk cuts %s short', async (_name, shortWrite) => {
+            if (skipReason)
+                return;
+            const volume = fakeVolumes.get(1)!;
+            const create = volume.createTemporaryFh.bind(volume);
+            vi.spyOn(volume, 'createTemporaryFh').mockImplementation(async fileName => {
+                const fh = await create(fileName);
+                const write = fh.write.bind(fh) as (buffer: Buffer, offset: number, length: number) => Promise<unknown>;
+                let writeCount = 0;
+                (fh as any).write = (buffer: Buffer, offset: number, length: number) =>
+                    write(buffer, offset, ++writeCount === shortWrite ? length - 1 : length);
+                return fh;
+            });
+            const body = Buffer.from('small');
+            const response = await makeRequest({
+                method: 'PUT', port: serverPort, path: '/videos/short.bin', agent: false,
+                headers: { 'content-length': String(body.length) }, body
+            });
+            expect(response.statusCode).toBe(500);
+            await expectNothingLeftBehind();
+            await expectStillStoring();
+        });
+
         it('releases the volume when the failing disk also refuses the delete', async (ctx: TestContext) => {
             if (!ensureNotSkipped(ctx))
                 return;
