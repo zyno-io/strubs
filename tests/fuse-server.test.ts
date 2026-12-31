@@ -271,6 +271,28 @@ describe('FuseServer', () => {
         expect(readCb).toHaveBeenCalledWith(FUSE_ERRORS.EREMOTEIO);
     });
 
+    it('answers a pending read when the file is released during it', async () => {
+        const server = await importServer();
+        databaseMock.getObjectByPath.mockResolvedValue(createFileRecord());
+        const openCb = vi.fn();
+        await server.fuse_open('/object', 0, openCb);
+        const fd = openCb.mock.calls[0][1] as number;
+        const readCb = vi.fn();
+
+        server.fuse_read('/object', fd, Buffer.alloc(4), 4, 0, readCb);
+        const fileObject = fileObjectInstances[0];
+        fileObject.close.mockImplementation(async () => { fileObject.emit('close'); });
+        await new Promise(resolve => setImmediate(resolve));
+
+        await server.fuse_release('/object', fd, vi.fn());
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(readCb).toHaveBeenCalledTimes(1);
+        expect(readCb).toHaveBeenCalledWith(FUSE_ERRORS.EREMOTEIO);
+        expect(fileObject.releaseIOLock).toHaveBeenCalledTimes(1);
+        expect(fileObject.listenerCount('close')).toBe(0);
+    });
+
     it('returns 0 bytes when read starts beyond EOF', async () => {
         const server = await importServer();
         const record = createFileRecord();

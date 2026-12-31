@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import type { AddressInfo } from 'net';
 import type { TestContext } from 'vitest';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hydratePlan } from './helpers/plan';
 
 import type { StoredObjectRecord } from '../lib/io/file-object';
@@ -109,6 +109,10 @@ class FakeVolume {
     bytesPending = 0;
     bytesUsedData = 0;
     bytesUsedParity = 0;
+    // Test hooks: hold up (or fail) slice I/O at a precise point, and see which handles are still open.
+    beforeOpen: (() => Promise<void>) | null = null;
+    beforeRead: (() => Promise<void>) | null = null;
+    readonly openHandles = new Set<FakeVolumeHandle>();
 
     constructor(id: number, basePath: string) {
         this.id = id;
@@ -140,7 +144,16 @@ class FakeVolume {
     }
 
     async openCommittedFh(fileName: string): Promise<FakeVolumeHandle> {
-        return fs.open(this.resolveCommitted(fileName), 'r');
+        await this.beforeOpen?.();
+        const fh = await fs.open(this.resolveCommitted(fileName), 'r');
+        const read = fh.read.bind(fh) as (...args: unknown[]) => Promise<unknown>;
+        (fh as any).read = async (...args: unknown[]) => {
+            await this.beforeRead?.();
+            return read(...args);
+        };
+        this.openHandles.add(fh);
+        fh.once('close', () => this.openHandles.delete(fh));
+        return fh;
     }
 
     async commitTemporaryFile(fileName: string): Promise<void> {
@@ -365,6 +378,35 @@ type HttpResponseDetails = {
     body: Buffer;
 };
 
+// A point where slice I/O stops until the test lets it go on.
+const createGate = () => {
+    let markReached: () => void = () => {};
+    let release: () => void = () => {};
+    const reached = new Promise<void>(resolve => { markReached = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    return { reached, release, wait: (): Promise<void> => { markReached(); return released; } };
+};
+
+const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 25));
+
+// service.ts exits the process on any unhandled rejection, so one here is a crash in production.
+const unhandledRejections: unknown[] = [];
+const recordUnhandledRejection = (err: unknown): void => { unhandledRejections.push(err); };
+
+const countOpenHandles = (): number =>
+    Array.from(fakeVolumes.values()).reduce((sum, volume) => sum + volume.openHandles.size, 0);
+
+const resetVolumeHooks = (): void => {
+    for (const volume of fakeVolumes.values()) {
+        volume.beforeOpen = null;
+        volume.beforeRead = null;
+    }
+};
+
+const failWith = (code: string) => async (): Promise<void> => {
+    throw Object.assign(new Error(`mock ${code}`), { code });
+};
+
 describe('HttpServer integration', () => {
     let nodeServer: http.Server;
     let serverPort: number;
@@ -433,6 +475,7 @@ describe('HttpServer integration', () => {
                 response => {
                     const chunks: Buffer[] = [];
                     response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+                    response.on('error', reject);
                     response.on('end', () => {
                         resolve({
                             statusCode: response.statusCode ?? undefined,
@@ -567,5 +610,119 @@ describe('HttpServer integration', () => {
         for (const volume of fakeVolumes.values()) {
             expect(await volume.listCommitted()).toHaveLength(0);
         }
+    });
+
+    describe('canceled and failed downloads', () => {
+        const payload = Buffer.from(Array.from({ length: 4000 }, (_unused, index) => index & 0xff));
+
+        beforeEach(() => {
+            unhandledRejections.length = 0;
+            process.on('unhandledRejection', recordUnhandledRejection);
+        });
+
+        afterEach(() => {
+            process.off('unhandledRejection', recordUnhandledRejection);
+            resetVolumeHooks();
+            for (const volume of fakeVolumes.values())
+                volume.isReadable = true;
+        });
+
+        const startDownload = (targetPath: string): { request: http.ClientRequest; done: Promise<void> } => {
+            const request = http.get({ hostname: '127.0.0.1', port: serverPort, path: targetPath, agent: false });
+            const done = new Promise<void>(resolve => {
+                request.on('error', () => {});
+                request.on('response', response => {
+                    response.on('error', () => {});
+                    response.resume();
+                });
+                request.on('close', () => resolve());
+            });
+            return { request, done };
+        };
+
+        const expectStillServing = async (targetPath: string): Promise<void> => {
+            const response = await makeRequest({ method: 'GET', port: serverPort, path: targetPath, agent: false });
+            expect(response.statusCode).toBe(200);
+            expect(response.body.equals(payload)).toBe(true);
+        };
+
+        it('survives a client that disconnects in the middle of a degraded read', async (ctx: TestContext) => {
+            if (!ensureNotSkipped(ctx))
+                return;
+            await storeObject('/videos/degraded.bin', payload);
+            fakeVolumes.get(1)!.isReadable = false;
+
+            // Reads of slice 1: header, first chunk set, then hold the second one.
+            const gate = createGate();
+            let reads = 0;
+            fakeVolumes.get(2)!.beforeRead = async () => {
+                if (++reads === 3)
+                    await gate.wait();
+            };
+            const { request, done } = startDownload('/videos/degraded.bin');
+            await gate.reached;
+            request.destroy();
+            await done;
+            await settle();
+            gate.release();
+            await vi.waitFor(() => expect(countOpenHandles()).toBe(0));
+            await settle();
+
+            expect(unhandledRejections).toEqual([]);
+            await expectStillServing('/videos/degraded.bin');
+        });
+
+        it('closes the file when the client disconnects while it is being opened', async (ctx: TestContext) => {
+            if (!ensureNotSkipped(ctx))
+                return;
+            await storeObject('/videos/opening.bin', payload);
+
+            const gate = createGate();
+            fakeVolumes.get(1)!.beforeOpen = gate.wait;
+            const { request, done } = startDownload('/videos/opening.bin');
+            await gate.reached;
+            request.destroy();
+            await done;
+            await settle();
+            gate.release();
+            await settle();
+
+            expect(countOpenHandles()).toBe(0);
+            expect(unhandledRejections).toEqual([]);
+            fakeVolumes.get(1)!.beforeOpen = null;
+            await expectStillServing('/videos/opening.bin');
+        });
+
+        it('fails only the request that hits a real quorum failure', async (ctx: TestContext) => {
+            if (!ensureNotSkipped(ctx))
+                return;
+            await storeObject('/videos/lost.bin', payload);
+            fakeVolumes.get(1)!.isReadable = false;
+
+            let reads = 0;
+            fakeVolumes.get(2)!.beforeRead = async () => {
+                if (++reads >= 3)
+                    await failWith('EIO')();
+            };
+            await expect(makeRequest({ method: 'GET', port: serverPort, path: '/videos/lost.bin', agent: false })).rejects.toThrow();
+            await vi.waitFor(() => expect(countOpenHandles()).toBe(0));
+            expect(unhandledRejections).toEqual([]);
+
+            resetVolumeHooks();
+            fakeVolumes.get(1)!.isReadable = true;
+            await expectStillServing('/videos/lost.bin');
+        });
+
+        it('closes the file after refusing a range it cannot serve', async (ctx: TestContext) => {
+            if (!ensureNotSkipped(ctx))
+                return;
+            await storeObject('/videos/range.bin', payload);
+            const response = await makeRequest({
+                method: 'GET', port: serverPort, path: '/videos/range.bin', agent: false,
+                headers: { range: `bytes=${payload.length}-` }
+            });
+            expect(response.statusCode).toBe(416);
+            await vi.waitFor(() => expect(countOpenHandles()).toBe(0));
+        });
     });
 });

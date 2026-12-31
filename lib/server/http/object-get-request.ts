@@ -48,10 +48,20 @@ export class ObjectGetRequest {
 
             const object = await this.deps.fileObjectService.openForRead(this.objectRecord, { requestId: `http-${this.requestId}` });
 
+            // The client can leave while the slices are opening. 'close' has already fired by then, so the
+            // listener below would never run and the slices would stay open for good.
+            if (this.response.destroyed) {
+                this.logger('request for ' + this.request.url + ' canceled before file was opened');
+                await this._closeObject(object);
+                return;
+            }
+
             const rangeHeader = this._getHeaderValue(this.request.headers.range);
             if (rangeHeader) {
-                if (!this._configureRangeResponse(rangeHeader, object))
+                if (!this._configureRangeResponse(rangeHeader, object)) {
+                    await this._closeObject(object);
                     return;
+                }
             }
             else {
                 this.response.setHeader('Content-Length', object.size);
@@ -74,7 +84,7 @@ export class ObjectGetRequest {
                 const handleEnd = (): void => {
                     cleanup();
                     isComplete = true;
-                    object.close().finally(() => {
+                    void this._closeObject(object).then(() => {
                         this.response.end();
                         resolve();
                     });
@@ -88,7 +98,7 @@ export class ObjectGetRequest {
                     if (isComplete) return;
                     cleanup();
                     this.logger('request for ' + this.request.url + ' canceled before file completed');
-                    object.close().finally(() => resolve());
+                    void this._closeObject(object).then(resolve);
                 });
             });
         }
@@ -98,6 +108,16 @@ export class ObjectGetRequest {
             this.response.write('\n\nSTRUBS encountered an error. transfer incomplete.');
             this.response.end();
             throw err;
+        }
+    }
+
+    // Never rejects: a failure to close must not become an unhandled rejection.
+    private async _closeObject(object: FileObject): Promise<void> {
+        try {
+            await object.close();
+        }
+        catch (err) {
+            this.logger.error('failed to close file object:', err);
         }
     }
 

@@ -2,7 +2,7 @@ import { once } from 'events';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { beforeAll, afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hydratePlan } from './helpers/plan';
 
 import { constants } from '../lib/constants';
@@ -108,6 +108,10 @@ class FakeVolume {
     bytesPending = 0;
     bytesUsedData = 0;
     bytesUsedParity = 0;
+    // Test hooks: hold up (or fail) slice I/O at a precise point, and see which handles are still open.
+    beforeOpen: (() => Promise<void>) | null = null;
+    beforeRead: (() => Promise<void>) | null = null;
+    readonly openHandles = new Set<FakeVolumeHandle>();
 
     constructor(id: number, basePath: string) {
         this.id = id;
@@ -134,7 +138,16 @@ class FakeVolume {
     }
 
     async openCommittedFh(fileName: string): Promise<FakeVolumeHandle> {
-        return fs.open(this.resolveCommitted(fileName), 'r');
+        await this.beforeOpen?.();
+        const fh = await fs.open(this.resolveCommitted(fileName), 'r');
+        const read = fh.read.bind(fh) as (...args: unknown[]) => Promise<unknown>;
+        (fh as any).read = async (...args: unknown[]) => {
+            await this.beforeRead?.();
+            return read(...args);
+        };
+        this.openHandles.add(fh);
+        fh.once('close', () => this.openHandles.delete(fh));
+        return fh;
     }
 
     async commitTemporaryFile(fileName: string): Promise<void> {
@@ -274,6 +287,35 @@ const listFiles = async (dir: string): Promise<string[]> => {
         if (err.code === 'ENOENT') return [];
         throw err;
     }
+};
+
+// A point where slice I/O stops until the test lets it go on.
+const createGate = () => {
+    let markReached: () => void = () => {};
+    let release: () => void = () => {};
+    const reached = new Promise<void>(resolve => { markReached = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    return { reached, release, wait: (): Promise<void> => { markReached(); return released; } };
+};
+
+const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 25));
+
+// service.ts exits the process on any unhandled rejection, so one here is a crash in production.
+const unhandledRejections: unknown[] = [];
+const recordUnhandledRejection = (err: unknown): void => { unhandledRejections.push(err); };
+
+const countOpenHandles = (): number =>
+    Array.from(fakeVolumes.values()).reduce((sum, volume) => sum + volume.openHandles.size, 0);
+
+const resetVolumeHooks = (): void => {
+    for (const volume of fakeVolumes.values()) {
+        volume.beforeOpen = null;
+        volume.beforeRead = null;
+    }
+};
+
+const failWith = (code: string) => async (): Promise<void> => {
+    throw Object.assign(new Error(`mock ${code}`), { code });
 };
 
 describe('FileObject integration', () => {
@@ -519,5 +561,149 @@ describe('FileObject integration', () => {
             expect(await listFiles(volume.tempPath)).toHaveLength(0);
         }
         expect(databaseMock.deleteObjectById).not.toHaveBeenCalled();
+    });
+
+    describe('reads that are canceled or fail', () => {
+        const payload = Buffer.from(Array.from({ length: 2000 }, (_unused, index) => index & 0xff));
+        let heldBefore: ReturnType<typeof volumePriorityManager.getStats>;
+        let handlesBefore: number;
+
+        beforeEach(() => {
+            unhandledRejections.length = 0;
+            process.on('unhandledRejection', recordUnhandledRejection);
+            databaseMock.upsertFault.mockClear();
+            heldBefore = volumePriorityManager.getStats();
+            handlesBefore = countOpenHandles();
+        });
+
+        afterEach(() => {
+            process.off('unhandledRejection', recordUnhandledRejection);
+            resetVolumeHooks();
+        });
+
+        // Slice 0 is missing, so every read needs slice 1 AND parity: the array is at its minimum.
+        const openDegraded = async (): Promise<FileObject> => {
+            const writer = new FileObject();
+            await writer.createWithSize(payload.length);
+            await writeToObject(writer, payload);
+            await writer.commit();
+            const storedRecord = databaseMock.createObjectRecord.mock.calls[0][0];
+            const object = new FileObject();
+            await object.loadFromRecord({ ...storedRecord, unavailableSlices: [0] });
+            await object.prepareForRead();
+            return object;
+        };
+
+        const expectNothingLeaked = (): void => {
+            expect(countOpenHandles()).toBe(handlesBefore);
+            expect(volumePriorityManager.getStats()).toEqual(heldBefore);
+        };
+
+        it('does not fault a healthy slice or reject when closed between the data and parity reads', async () => {
+            const object = await openDegraded();
+            const gate = createGate();
+            // Let the first chunk set through so parity is already open, then stop the next one while it
+            // reads slice 1. Parity is idle at that point, so close() can get to it first.
+            object.once('data', () => { fakeVolumes.get(2)!.beforeRead = gate.wait; });
+            object.setReadRange(0, payload.length, true);
+            object.resume();
+            await gate.reached;
+
+            const closing = object.close();
+            await settle();
+            gate.release();
+            await closing;
+            await settle();
+
+            expect(unhandledRejections).toEqual([]);
+            expect(databaseMock.upsertFault).not.toHaveBeenCalled();
+            expectNothingLeaked();
+        });
+
+        it('closes a parity slice that was still opening when the read was canceled', async () => {
+            const object = await openDegraded();
+            const gate = createGate();
+            fakeVolumes.get(3)!.beforeOpen = gate.wait;
+            object.setReadRange(0, payload.length, true);
+            object.resume();
+            await gate.reached;
+
+            const closing = object.close();
+            await settle();
+            gate.release();
+            await closing;
+            await settle();
+
+            expect(unhandledRejections).toEqual([]);
+            expect(databaseMock.upsertFault).not.toHaveBeenCalled();
+            expectNothingLeaked();
+        });
+
+        it('still reports a real slice error that arrives after the read was canceled', async () => {
+            const object = await openDegraded();
+            const gate = createGate();
+            fakeVolumes.get(2)!.beforeRead = async () => {
+                await gate.wait();
+                await failWith('EIO')();
+            };
+            object.setReadRange(0, payload.length, true);
+            object.resume();
+            await gate.reached;
+
+            const closing = object.close();
+            gate.release();
+            await closing;
+            await settle();
+
+            expect(unhandledRejections).toEqual([]);
+            expect(databaseMock.upsertFault).toHaveBeenCalledTimes(1);
+            expect(databaseMock.upsertFault).toHaveBeenCalledWith(expect.objectContaining({ sliceIndex: 1, code: 'EIO' }));
+            expectNothingLeaked();
+        });
+
+        it('contains a quorum failure when nothing is listening for it', async () => {
+            const object = await openDegraded();
+            fakeVolumes.get(2)!.beforeRead = failWith('EIO');
+            object.setReadRange(0, payload.length, true);
+            object.resume();
+            await settle();
+
+            expect(unhandledRejections).toEqual([]);
+            await object.close();
+            expectNothingLeaked();
+        });
+
+        it('can seek and read again after a read failed', async () => {
+            const object = await openDegraded();
+            fakeVolumes.get(2)!.beforeRead = failWith('EIO');
+            object.setReadRange(0, 16);
+            const failure = once(object, 'error').then(([err]) => err, err => err);
+            object.resume();
+            await expect(failure).resolves.toMatchObject({ code: 'EQUORUM' });
+
+            // Same open file, next read: this is what FUSE does with a file descriptor.
+            resetVolumeHooks();
+            const data = once(object, 'data');
+            object.setReadRange(100, 116);
+            const [chunk] = await data;
+            expect(chunk).toEqual(payload.subarray(100, 116));
+
+            await object.close();
+            expectNothingLeaked();
+        });
+
+        it('releases the slices it opened when the object cannot be opened', async () => {
+            const writer = new FileObject();
+            await writer.createWithSize(payload.length);
+            await writeToObject(writer, payload);
+            await writer.commit();
+            const storedRecord = databaseMock.createObjectRecord.mock.calls[0][0];
+
+            const object = new FileObject();
+            await object.loadFromRecord({ ...storedRecord, unavailableSlices: [2] });
+            fakeVolumes.get(1)!.beforeOpen = failWith('EIO');
+            await expect(object.prepareForRead()).rejects.toThrow('failed to open file object');
+            expectNothingLeaked();
+        });
     });
 });
