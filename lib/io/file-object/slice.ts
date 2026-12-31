@@ -127,7 +127,7 @@ export class Slice {
 
             try {
                 ioShutdown.throwIfAborted();
-                await outputFh.write(writeBuf, 0, constants.FILE_HEADER_SIZE);
+                await this._writeFully(outputFh, writeBuf, constants.FILE_HEADER_SIZE);
             } catch (err) {
                 // Release priority hold on error to prevent deadlock
                 this._releasePriorityHold();
@@ -161,13 +161,21 @@ export class Slice {
             data.copy(writeBuf, constants.CHUNK_HEADER_SIZE, 0, dataLen);
             await hash(constants.CHUNK_HEADER_ALGO, writeBuf, constants.CHUNK_HEADER_SIZE, dataLen, writeBuf, 0);
             ioShutdown.throwIfAborted();
-            await this._outputFh.write(writeBuf, 0, chunkLen);
+            await this._writeFully(this._outputFh, writeBuf, chunkLen);
 
             this._size += chunkLen;
         }
         finally {
             this._isPerformingIO = false;
         }
+    }
+
+    // A disk that fills up partway through a write reports fewer bytes, not an error. Unchecked, the slice would
+    // be committed as good with data missing.
+    private async _writeFully(outputFh: FileHandle, buffer: Buffer, length: number): Promise<void> {
+        const { bytesWritten } = await outputFh.write(buffer, 0, length);
+        if (bytesWritten !== length)
+            throw this._decorateError(new Error(`short write on slice: ${bytesWritten}/${length}`), 'EIO');
     }
 
     isAvailable(): boolean {
@@ -430,14 +438,15 @@ export class Slice {
     async delete(): Promise<void> {
         await this._waitForIdle('delete');
 
-        if (this._mode === 'write' && this._outputFh) {
-            await this._outputFh.close();
-            this._outputFh = null;
-        }
-
         this._isPerformingIO = true;
 
         try {
+            if (this._mode === 'write' && this._outputFh) {
+                const outputFh = this._outputFh;
+                this._outputFh = null;
+                await outputFh.close().catch(err => this.log.error('failed to close slice before deleting it:', err));
+            }
+
             const sliceType: 'data' | 'parity' = this.sliceIndex < this.fileObject.dataSliceCount ? 'data' : 'parity';
 
             if (this._isCommitted) {
@@ -445,15 +454,20 @@ export class Slice {
                 this._volume.releaseCommittedBytes(this._size, sliceType);
             }
             else {
-                await this._volume.deleteTemporaryFile(this._fileName);
-                if (this._hasReservation)
-                    this._volume.releaseReservation(this._reservedBytes);
+                try {
+                    await this._volume.deleteTemporaryFile(this._fileName);
+                }
+                finally {
+                    if (this._hasReservation)
+                        this._volume.releaseReservation(this._reservedBytes);
+                }
             }
-
-            this._releasePriorityHold();
-            this._mode = null;
         }
         finally {
+            // Even when a failing disk refuses the delete: a hold left behind blocks every verify and repair on
+            // this volume until the next restart.
+            this._releasePriorityHold();
+            this._mode = null;
             this._isPerformingIO = false;
         }
     }

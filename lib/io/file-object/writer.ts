@@ -46,7 +46,12 @@ export class FileObjectWriter extends Base {
         this._configureStartState();
         await this._instantiateSlices();
 
-        await Promise.all(this._slices.map(slice => slice.create()));
+        // Let every create finish before reporting a failure. The caller aborts next, and a slice that is still
+        // being created then can't be cleaned up.
+        const results = await Promise.allSettled(this._slices.map(slice => slice.create()));
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure)
+            throw failure.reason;
     }
 
     async write(data: Buffer): Promise<void> {
@@ -167,22 +172,30 @@ export class FileObjectWriter extends Base {
         const promise = this._slices[sliceIndex].writeChunk(data);
         this._sliceWritePromises[sliceIndex] = promise;
 
-        promise.then(() => {
-            this._sliceWritePromises[sliceIndex] = null;
-        });
+        // Nobody may be waiting on this write yet, and an unhandled rejection ends the process. Leave a failed
+        // write in place: the next write to this slice, or finish(), awaits it and reports the error.
+        promise.then(
+            () => { this._sliceWritePromises[sliceIndex] = null; },
+            () => {}
+        );
     }
 
     async abort(): Promise<void> {
         this._isAborting = true;
 
+        // A slice that failed is usually why we are here. Wait for the work in flight, but never let one
+        // slice's error stop the others from being cleaned up.
         if (this._commitPromises)
-            await Promise.all(this._commitPromises);
+            await Promise.allSettled(this._commitPromises);
 
         const deletePromises = this._slices.map(async (slice, sliceIndex) => {
-            const pendingWrite = this._sliceWritePromises[sliceIndex];
-            if (pendingWrite)
-                await pendingWrite;
-            await slice.delete();
+            try {
+                await this._sliceWritePromises[sliceIndex]?.catch(() => {});
+                await slice.delete();
+            }
+            catch (err) {
+                this.logger.error('failed to delete slice %d:', sliceIndex, err);
+            }
         });
 
         await Promise.all(deletePromises);
