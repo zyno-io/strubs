@@ -661,6 +661,35 @@ describe('FileObject integration', () => {
             expectNothingLeaked();
         });
 
+        it('does not wait for a hung disk to close the healthy slices', async () => {
+            const object = await openDegraded();
+            const gate = createGate();
+            const parity = fakeVolumes.get(3)!;
+            // Parity opens, but its header read never returns. Closing a handle waits for its pending read.
+            parity.beforeRead = gate.wait;
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+            try {
+                object.setReadRange(0, payload.length, true);
+                object.resume();
+                await gate.reached;
+                const stuck = Array.from(parity.openHandles).at(-1)!;
+                const close = stuck.close.bind(stuck);
+                stuck.close = async () => { await gate.wait(); await close(); };
+
+                const closing = object.close();
+                await vi.advanceTimersByTimeAsync(30000);
+                await closing;
+                // Only the stuck handle is left.
+                expect(countOpenHandles()).toBe(handlesBefore + 1);
+            }
+            finally {
+                vi.useRealTimers();
+                gate.release();
+            }
+            await vi.waitFor(() => expectNothingLeaked());
+            expect(unhandledRejections).toEqual([]);
+        });
+
         it('contains a quorum failure when nothing is listening for it', async () => {
             const object = await openDegraded();
             fakeVolumes.get(2)!.beforeRead = failWith('EIO');

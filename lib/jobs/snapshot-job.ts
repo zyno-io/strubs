@@ -75,8 +75,13 @@ const defaultDeps: SnapshotJobDeps = {
         await object.prepareForRead();
         object.setReadRange(0, object.size, true);
 
-        await pipeline(object as unknown as NodeJS.ReadableStream, require('fs').createWriteStream(localPath));
-        await object.close();
+        try {
+            await pipeline(object as unknown as NodeJS.ReadableStream, require('fs').createWriteStream(localPath));
+        }
+        finally {
+            // pipeline() only destroys the stream when it fails; the slices stay open until close().
+            await object.close();
+        }
     },
     publish: async (snapshot: ManifestSnapshotRef, previous: ManifestSnapshotRef | null) => {
         const { bootstrapManifestWriter } = require('../io/bootstrap-manifest') as typeof import('../io/bootstrap-manifest');
