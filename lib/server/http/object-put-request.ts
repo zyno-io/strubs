@@ -68,21 +68,22 @@ export class ObjectPutRequest {
                 object.removeAllListeners('drain');
                 object.removeAllListeners('error');
                 object.removeAllListeners('finish');
+
+                // Data that is still queued can fail after this, and an 'error' event with no listener ends the
+                // process.
+                const logLateError = (err: Error): void => this.logger('error after the upload ended', err);
+                this.request.on('error', logLateError);
+                object.on('error', logLateError);
             };
 
-            const rejectWithCleanup = (err: Error): void => {
+            // Only the first failure gets here: cleanup() removes every listener that calls this.
+            const fail = (err: Error): void => {
                 cleanup();
+                // Discard the rest of the body, so that a client that is still sending gets to read the response.
+                this.request.resume();
+                // Answer without waiting for this. It can take as long as the disk that failed.
+                object.delete().catch(deleteErr => this.logger('error deleting failed upload', deleteErr));
                 reject(err);
-            };
-            const handleAbort = async (): Promise<void> => {
-                this.logger('client aborted request to store object at ' + this.request.url);
-                try {
-                    await object.delete();
-                }
-                catch (err) {
-                    this.logger('error deleting aborted object', err);
-                }
-                rejectWithCleanup(new ClientAbortError());
             };
 
             this.request.on('data', data => {
@@ -92,27 +93,20 @@ export class ObjectPutRequest {
             });
 
             this.request.on('aborted', () => {
-                void handleAbort();
+                this.logger('client aborted request to store object at ' + this.request.url);
+                fail(new ClientAbortError());
             });
 
-            this.request.on('end', async () => {
-                if (bytesExpected !== bytesReceived) {
-                    try {
-                        await object.delete();
-                    }
-                    catch (err) {
-                        this.logger('error deleting mismatched object', err);
-                    }
-                    return rejectWithCleanup(new LengthMismatchError(bytesExpected, bytesReceived));
-                }
+            this.request.on('end', () => {
+                if (bytesExpected !== bytesReceived)
+                    return fail(new LengthMismatchError(bytesExpected, bytesReceived));
 
                 object.end();
             });
 
             this.request.on('error', err => {
                 this.logger('request error', err);
-                object.delete().catch(() => {});
-                rejectWithCleanup(err as Error);
+                fail(err as Error);
             });
 
             object.on('drain', () => {
@@ -121,14 +115,17 @@ export class ObjectPutRequest {
 
             object.on('error', err => {
                 this.logger('object error', err);
-                void object.delete();
-                rejectWithCleanup(err as Error);
+                fail(err as Error);
             });
 
             object.on('finish', () => {
                 cleanup();
                 resolve(object);
             });
+
+            // The client left while the slices were being created, so none of the events above will come.
+            if (this.request.destroyed)
+                fail(new ClientAbortError());
         });
     }
 

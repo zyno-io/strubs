@@ -426,14 +426,15 @@ export class Slice {
     async delete(): Promise<void> {
         await this._waitForIdle('delete');
 
-        if (this._mode === 'write' && this._outputFh) {
-            await this._outputFh.close();
-            this._outputFh = null;
-        }
-
         this._isPerformingIO = true;
 
         try {
+            if (this._mode === 'write' && this._outputFh) {
+                const outputFh = this._outputFh;
+                this._outputFh = null;
+                await outputFh.close().catch(err => this.log.error('failed to close slice before deleting it:', err));
+            }
+
             const sliceType: 'data' | 'parity' = this.sliceIndex < this.fileObject.dataSliceCount ? 'data' : 'parity';
 
             if (this._isCommitted) {
@@ -441,15 +442,20 @@ export class Slice {
                 this._volume.releaseCommittedBytes(this._size, sliceType);
             }
             else {
-                await this._volume.deleteTemporaryFile(this._fileName);
-                if (this._hasReservation)
-                    this._volume.releaseReservation(this._reservedBytes);
+                try {
+                    await this._volume.deleteTemporaryFile(this._fileName);
+                }
+                finally {
+                    if (this._hasReservation)
+                        this._volume.releaseReservation(this._reservedBytes);
+                }
             }
-
-            this._releasePriorityHold();
-            this._mode = null;
         }
         finally {
+            // Even when a failing disk refuses the delete: a hold left behind blocks every verify and repair on
+            // this volume until the next restart.
+            this._releasePriorityHold();
+            this._mode = null;
             this._isPerformingIO = false;
         }
     }

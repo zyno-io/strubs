@@ -167,22 +167,30 @@ export class FileObjectWriter extends Base {
         const promise = this._slices[sliceIndex].writeChunk(data);
         this._sliceWritePromises[sliceIndex] = promise;
 
-        promise.then(() => {
-            this._sliceWritePromises[sliceIndex] = null;
-        });
+        // Nobody may be waiting on this write yet, and an unhandled rejection ends the process. Leave a failed
+        // write in place: the next write to this slice, or finish(), awaits it and reports the error.
+        promise.then(
+            () => { this._sliceWritePromises[sliceIndex] = null; },
+            () => {}
+        );
     }
 
     async abort(): Promise<void> {
         this._isAborting = true;
 
+        // A slice that failed is usually why we are here. Wait for the work in flight, but never let one
+        // slice's error stop the others from being cleaned up.
         if (this._commitPromises)
-            await Promise.all(this._commitPromises);
+            await Promise.allSettled(this._commitPromises);
 
         const deletePromises = this._slices.map(async (slice, sliceIndex) => {
-            const pendingWrite = this._sliceWritePromises[sliceIndex];
-            if (pendingWrite)
-                await pendingWrite;
-            await slice.delete();
+            try {
+                await this._sliceWritePromises[sliceIndex]?.catch(() => {});
+                await slice.delete();
+            }
+            catch (err) {
+                this.logger.error('failed to delete slice %d:', sliceIndex, err);
+            }
         });
 
         await Promise.all(deletePromises);

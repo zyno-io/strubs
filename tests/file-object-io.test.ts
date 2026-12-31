@@ -260,6 +260,39 @@ describe('FileObjectWriter/Reader/Destroyer internals', () => {
             await expect(writer.write(Buffer.alloc(1))).rejects.toThrow('hash not initialized');
         });
 
+        it('reports a failed slice write from finish without an unhandled rejection', async () => {
+            const unhandled: unknown[] = [];
+            const onUnhandled = (err: unknown): void => { unhandled.push(err); };
+            process.on('unhandledRejection', onUnhandled);
+            try {
+                const writer = new FileObjectWriter(createFileObjectStub({ size: 64 }));
+                await writer.prepare();
+                vi.spyOn(MockSlice.instances[1]!, 'writeChunk').mockRejectedValue(new Error('disk write failed'));
+                await writer.write(Buffer.alloc(64, 0xaa)).catch(() => {});
+                await new Promise(resolve => setImmediate(resolve));
+                await expect(writer.finish()).rejects.toThrow('disk write failed');
+                expect(unhandled).toEqual([]);
+            }
+            finally {
+                process.off('unhandledRejection', onUnhandled);
+            }
+        });
+
+        it('deletes every slice during abort even when a write, a close and a delete have failed', async () => {
+            const writer = new FileObjectWriter(createFileObjectStub({ size: 64 }));
+            await writer.prepare();
+            const failedWrite = Promise.reject(new Error('disk write failed'));
+            failedWrite.catch(() => {});
+            (writer as any)._sliceWritePromises[0] = failedWrite;
+            MockSlice.closeErrorIndex = 1;
+            await expect(writer.commit()).rejects.toThrow('close fail');
+            MockSlice.deleteErrorIndex = 1;
+
+            await writer.abort();
+
+            expect(MockSlice.instances.map(slice => slice.deleted)).toEqual([true, false, true]);
+        });
+
         it('waits for outstanding commit promises during abort', async () => {
             const writer = new FileObjectWriter(createFileObjectStub({ size: 4 }));
             await writer.prepare();
