@@ -3,6 +3,7 @@ import type { FileObject } from '../file-object';
 import { remediationService } from '../../remediation/service';
 import type { RepairBlockDetails } from '../../remediation/fault';
 import { Base } from './base';
+import { ioShutdown } from '../io-shutdown';
 
 // After this many fresh read faults on one slice within a single read, stop
 // re-attempting it and reconstruct it from parity for the rest of the read
@@ -28,6 +29,12 @@ export class FileObjectReader extends Base {
     private readonly _failedSlices = new Set<number>();
     private readonly _faultCounts = new Map<number, number>();
     private _currentChunkSetIndex = 0;
+
+    // Set for good by close(). A degraded read touches the slices in stages (data, then parity), so a
+    // close can land between two stages. No slice I/O may start after that: it would hit a slice we are
+    // closing ourselves, and be mistaken for a fault on a healthy disk.
+    private _isClosed = false;
+    private readonly _pendingSliceOps = new Set<Promise<unknown>>();
 
     constructor(fileObject: FileObject) {
         super(fileObject);
@@ -81,7 +88,7 @@ export class FileObjectReader extends Base {
                 this._openSliceIdxs.push(index);
                 return;
             }
-            if (this.isIOAbortError(result.reason))
+            if (this.isCanceledError(result.reason))
                 throw result.reason;
             this.handleSliceFault(index, result.reason);
             this._failedSlices.add(index);
@@ -103,8 +110,27 @@ export class FileObjectReader extends Base {
     private async ensureSliceOpen(index: number): Promise<void> {
         if (this._openSliceIdxs.includes(index))
             return;
-        await this._slices[index].open();
-        this._openSliceIdxs.push(index);
+        await this._runSliceOp(async () => {
+            await this._slices[index].open();
+            this._openSliceIdxs.push(index);
+        });
+    }
+
+    // All slice I/O of a read goes through here, so close() can refuse new work and wait for the rest.
+    private async _runSliceOp<T>(op: () => Promise<T>): Promise<T> {
+        if (this._isClosed) {
+            const err = new Error('file object reader was closed') as Error & { code?: string };
+            err.code = 'ECLOSED';
+            throw err;
+        }
+        const pending = op();
+        this._pendingSliceOps.add(pending);
+        try {
+            return await pending;
+        }
+        finally {
+            this._pendingSliceOps.delete(pending);
+        }
     }
 
     setReadRange(start: number, end: number): void {
@@ -215,7 +241,7 @@ export class FileObjectReader extends Base {
                 sources.add(index);
                 return;
             }
-            if (this.isIOAbortError(result.reason))
+            if (this.isCanceledError(result.reason))
                 throw result.reason;
             this.handleSliceFault(index, result.reason);
             missingNeeded = true;
@@ -242,7 +268,7 @@ export class FileObjectReader extends Base {
                 sources.add(index);
                 return;
             }
-            if (this.isIOAbortError(result.reason))
+            if (this.isCanceledError(result.reason))
                 throw result.reason;
             this.handleSliceFault(index, result.reason);
         });
@@ -259,7 +285,7 @@ export class FileObjectReader extends Base {
                 sources.add(index);
             }
             catch (err) {
-                if (this.isIOAbortError(err))
+                if (this.isCanceledError(err))
                     throw err;
                 this.handleSliceFault(index, err);
             }
@@ -366,9 +392,11 @@ export class FileObjectReader extends Base {
     }
 
     private async _readSliceChunk(index: number, chunkIndex: number): Promise<Buffer> {
-        const slice = this._slices[index];
-        slice.seekToChunkIndex(chunkIndex);
-        return slice.readChunk();
+        return this._runSliceOp(() => {
+            const slice = this._slices[index];
+            slice.seekToChunkIndex(chunkIndex);
+            return slice.readChunk();
+        });
     }
 
     private handleSliceFault(index: number, err: unknown): void {
@@ -442,8 +470,11 @@ export class FileObjectReader extends Base {
         return Array.from(volumeIds).sort((a, b) => a - b);
     }
 
-    private isIOAbortError(err: unknown): boolean {
-        return (err as { code?: string } | undefined)?.code === 'IOABORT';
+    // We stopped the read ourselves (shutdown or close). That says nothing about the slice, so it must
+    // never be recorded as a fault.
+    private isCanceledError(err: unknown): boolean {
+        const code = (err as { code?: string } | undefined)?.code;
+        return code === 'IOABORT' || code === 'ECLOSED';
     }
 
     get hasReachedEOF(): boolean {
@@ -453,6 +484,11 @@ export class FileObjectReader extends Base {
     async close(): Promise<void> {
         this.logger('closing slices');
         this._hasReadSegment = true;
+        this._isClosed = true;
+        // Let slice I/O that already started finish before its handle goes away. This also catches a parity
+        // slice that is still opening, which would otherwise never be closed. On shutdown, don't wait.
+        if (!ioShutdown.isAborted())
+            await Promise.allSettled(this._pendingSliceOps);
         await this._closeSlices();
     }
 

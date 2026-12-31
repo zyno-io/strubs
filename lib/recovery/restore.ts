@@ -1012,8 +1012,13 @@ export const namespaceRestore = new NamespaceRestore({
         await object.loadFromRecord(rebuilt.record as never);
         await object.prepareForRead();
         object.setReadRange(0, object.size, true);
-        await pipeline(object as unknown as NodeJS.ReadableStream, createWriteStream(to));
-        await object.close();
+        try {
+            await pipeline(object as unknown as NodeJS.ReadableStream, createWriteStream(to));
+        }
+        finally {
+            // pipeline() only destroys the stream when it fails; the slices stay open until close().
+            await object.close();
+        }
     },
 
     fleetRestoreIncomplete: () => {

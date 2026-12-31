@@ -234,7 +234,11 @@ export class Slice {
             } catch (err) {
                 // Release priority hold on error to prevent deadlock
                 this._releasePriorityHold();
-                await this._cleanupInputHandle();
+                // After a timeout the read is still stuck in the kernel, and closing the handle waits for it.
+                // Don't: the caller must be able to give up on this disk.
+                const cleanup = this._cleanupInputHandle();
+                if ((err as { code?: string } | undefined)?.code !== 'ETIMEOUT')
+                    await cleanup;
 
                 // Preserve the underlying reason in the message (so EHEADER vs a
                 // genuine I/O fault is legible without opening the file) and keep

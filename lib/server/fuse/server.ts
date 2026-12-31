@@ -334,15 +334,21 @@ export class FuseServer {
                     reject(err);
                 };
 
+                // The file was released during this read, so no data or error will follow. Without this the
+                // read would never answer and would hold the IO lock forever.
+                const handleClose = (): void => handleError(new Error('file closed during read'));
+
                 // Use removeListener instead of removeAllListeners to only
                 // remove THIS read's handlers, not handlers from other reads
                 const cleanup = (): void => {
                     object.removeListener('data', handleData);
                     object.removeListener('error', handleError);
+                    object.removeListener('close', handleClose);
                 };
 
                 object.on('data', handleData);
                 object.on('error', handleError);
+                object.on('close', handleClose);
             });
 
             object.releaseIOLock();

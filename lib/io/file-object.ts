@@ -319,6 +319,9 @@ export class FileObject extends Duplex {
         }
         catch (err) {
             this.logger.error('failed to open slices:', err);
+            // The caller never gets an object to close, so release the slices that did open.
+            await this._reader.close();
+            this._reader = null;
             throw new Error('failed to open file object');
         }
 
@@ -448,7 +451,7 @@ export class FileObject extends Duplex {
 
     override async _read(): Promise<void> {
         if (this._mode !== 'read' || !this._reader)
-            return void this.emit('error', new Error('file object is not in a readable state'));
+            return this._failRead(new Error('file object is not in a readable state'));
 
         try {
             const buffer = await this._reader.readChunk();
@@ -465,19 +468,40 @@ export class FileObject extends Duplex {
             this._isAwaitingData = false;
         }
         catch (err) {
-            this.emit('error', err as Error);
+            this._failRead(err as Error);
         }
+    }
+
+    // Nothing awaits _read(), and emit('error') THROWS when there is no listener. That turns a failed read
+    // into an unhandled rejection, which terminates the process. So only emit when someone is listening.
+    private _failRead(err: Error): void {
+        if (this.destroyed) {
+            this.logger('read ended after close: %s', err.message);
+            return;
+        }
+
+        // The stream still considers this read outstanding and won't call _read() again by itself. Let the
+        // next setReadRange() do it, so one failed read doesn't hang every later read of an open file.
+        this._isAwaitingData = true;
+
+        if (this.listenerCount('error') === 0) {
+            this.logger.error('read failed with nothing listening:', err);
+            return;
+        }
+        this.emit('error', err);
     }
 
     async close(): Promise<void> {
         if (this._mode !== 'read' || !this._reader)
             throw new Error('file object is not in a readable state');
 
-        super.destroy();
-        await this._reader.close();
-
+        // Leave read mode first: a read must not start while the slices are closing.
+        const reader = this._reader;
         this._reader = null;
         this._mode = null;
+
+        super.destroy();
+        await reader.close();
     }
 
     async acquireIOLock(): Promise<void> {

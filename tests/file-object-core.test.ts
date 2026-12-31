@@ -110,6 +110,10 @@ vi.mock('stream', () => {
             return this;
         }
 
+        listenerCount(event: string): number {
+            return this.listeners[event]?.length ?? 0;
+        }
+
         emit(event: string, ...args: unknown[]): boolean {
             const items = this.listeners[event];
             if (!items || items.length === 0) return false;
