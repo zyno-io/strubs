@@ -203,6 +203,43 @@ describe('FuseServer', () => {
         expect(cb).toHaveBeenCalledWith(0, 0);
     });
 
+    it('gives overlapping opens their own descriptors', async () => {
+        const server = await importServer();
+        databaseMock.getObjectByPath.mockImplementation(async (path: string) => ({ ...createFileRecord(), id: path }));
+        const openCbA = vi.fn();
+        const openCbB = vi.fn();
+
+        await Promise.all([
+            server.fuse_open('/a', 0, openCbA),
+            server.fuse_open('/b', 0, openCbB)
+        ]);
+
+        const fds = [openCbA, openCbB].map(cb => cb.mock.calls[0][1] as number);
+        expect(new Set(fds).size).toBe(2);
+
+        // Each descriptor must reach the file it was opened for.
+        const openedPaths = fileObjectServiceMock.openForRead.mock.calls.map(call => call[0].id);
+        await server.fuse_release('/a', fds[0], vi.fn());
+        expect(fileObjectInstances[openedPaths.indexOf('a')].close).toHaveBeenCalledTimes(1);
+        expect(fileObjectInstances[openedPaths.indexOf('b')].close).not.toHaveBeenCalled();
+        await server.fuse_release('/b', fds[1], vi.fn());
+        expect(fileObjectInstances[openedPaths.indexOf('b')].close).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not use up a descriptor when opening fails', async () => {
+        const server = await importServer();
+        databaseMock.getObjectByPath.mockResolvedValue(createFileRecord());
+        fileObjectServiceMock.openForRead.mockRejectedValueOnce({ code: 'EIO' });
+        const failedCb = vi.fn();
+        const openCb = vi.fn();
+
+        await server.fuse_open('/object', 0, failedCb);
+        await server.fuse_open('/object', 0, openCb);
+
+        expect(failedCb).toHaveBeenCalledWith(FUSE_ERRORS.EIO);
+        expect(openCb).toHaveBeenCalledWith(0, 0);
+    });
+
     it('rejects write attempts in fuse_open', async () => {
         const server = await importServer();
         databaseMock.getObjectByPath.mockResolvedValue(createFileRecord());
