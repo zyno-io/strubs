@@ -266,12 +266,14 @@ export class FuseServer {
             if (accessFlags === 1) return cb(Fuse.EROFS);
             if (accessFlags !== 0) return cb(Fuse.EPERM);
 
+            const requestId = this._allocateRequestId();
+            const fileObjectInstance = await this.deps.fileObjectService.openForRead(this._ensureFileRecord(object), { requestId });
+
+            // Pick the descriptor and store it with no await in between, or an overlapping open can pick the
+            // same one and each file's reads would go to whichever was stored last.
             let fd = 0;
             while (this._fdCache[fd])
                 fd++;
-
-            const requestId = this._allocateRequestId();
-            const fileObjectInstance = await this.deps.fileObjectService.openForRead(this._ensureFileRecord(object), { requestId });
             this._fdCache[fd] = fileObjectInstance;
 
             cb(0, fd);
