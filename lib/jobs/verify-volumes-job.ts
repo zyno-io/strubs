@@ -570,9 +570,15 @@ export class VerifyVolumesJob {
             }
             if (shouldFinalize) {
                 const finishedAt = new Date().toISOString();
+                // Every target became unreadable or unhealthy while the run was queued or underway. It ran out of
+                // work, but it did not check those drives, so it must not go on record as completed.
+                const targets = this.volumeFilter ? Array.from(this.volumeFilter) : [];
+                const targetsLost = targets.length > 0 && this.getSkippedVolumes(targets).length === targets.length;
+                if (targetsLost)
+                    this.log.error('verify run %s ended early: none of its volumes can be verified any more', startedAt);
                 await this.deps.database.recordVerifyRunFinish(startedAt, {
                     finishedAt,
-                    status: 'completed',
+                    status: targetsLost ? 'stopped' : 'completed',
                     objectsVerified: this.progress.objectsVerified,
                     checksumErrors,
                     totalErrors
@@ -652,6 +658,7 @@ export class VerifyVolumesJob {
             let totalErrors = 0;
             let processedSlices = 0;
             const processedSliceKeys = new Set<string>();
+            const cleanSlices: Array<{ sliceIndex: number; volumeId: number | null; readStartedAt: number }> = [];
 
             for (let sliceIndex = 0; sliceIndex < totalSlices; sliceIndex++) {
                 if (run.cancelled)
@@ -667,7 +674,9 @@ export class VerifyVolumesJob {
                 try {
                     processedSlices++;
                     processedSliceKeys.add(descriptor.key);
+                    const readStartedAt = Date.now();
                     await verifier.verifySlice(sliceIndex);
+                    cleanSlices.push({ sliceIndex, volumeId: descriptor.volumeId, readStartedAt });
                 }
                 catch (err) {
                     if (isIOAbort(err)) {
@@ -722,6 +731,12 @@ export class VerifyVolumesJob {
                 record.id,
                 this.buildVerificationUpdate(record, startedAt, sliceErrors, processedSliceKeys)
             );
+
+            // A light verify only opened the slice, which proves nothing about its contents.
+            if (run.mode === 'full') {
+                for (const { sliceIndex, volumeId, readStartedAt } of cleanSlices)
+                    await this.deps.remediationService.clearVerifiedFault({ objectId: record.id, sliceIndex, volumeId }, readStartedAt);
+            }
 
             return {
                 checksumErrors,

@@ -178,6 +178,21 @@ export class RemediationService {
         return removed;
     }
 
+    // Every chunk of this slice was just read and checksummed without error, so an old fault on it is stale.
+    // Without this, a drive that verified clean kept its fault count, and the health monitor degraded it again.
+    // Left alone: what a slice read cannot judge (wrong parity, a rebuild that did not match the object), and
+    // anything reported after the read began.
+    async clearVerifiedFault(slice: Pick<SliceFaultInput, 'objectId' | 'sliceIndex' | 'volumeId'>, readStartedAt: number): Promise<boolean> {
+        const key = faultKey(slice);
+        const fault = this.faults.get(key);
+        if (!fault || fault.code === 'EPARITY' || fault.lastSeen >= readStartedAt)
+            return false;
+        if (fault.repairBlockedReason === 'reconstruction-mismatch' || fault.repairBlockedReason === 'unrecoverable')
+            return false;
+        this.log('clearing slice fault %s: the slice verified clean', key);
+        return this.clearFault(key);
+    }
+
     private persist(fault: SliceFault): Promise<void> {
         // Snapshot the mutable in-memory fault so the queued write reflects the
         // values at this occurrence, not whatever they become later.

@@ -220,7 +220,7 @@ volume 13 still holds 41027 live object slice(s); drain it first: POST /$/volume
 `POST /$/verify-volumes` returns `{startedAt, accepted, deferred?}`. Note the quiet cases:
 
 - **`accepted: false`** — a maintenance freeze is active, or a run is already going that doesn't cover your request. This is a **200**, not an error.
-- **`skipped`** — volumes this run will not read: `[{volumeId, reason}]`, where `reason` is `unhealthy`, `offline`, `disabled`, `deleted`, or `unknown`. Omitted when there are none. If you named volumes and *every one* would be skipped, the request is refused with a **400** instead of completing with nothing checked.
+- **`skipped`** — volumes a verify will not read right now: `[{volumeId, reason}]`, where `reason` is `unhealthy`, `offline`, `disabled`, `deleted`, or `unknown`. Omitted when there are none. A whole-fleet request doesn't list disabled or deleted volumes. If you named volumes and *every one* would be skipped, the request is refused with a **400** instead of completing with nothing checked.
 - **`deferred: true`** — a rebalance is running. Your request is *persisted and queued*, and will start when the rebalance finishes.
 
 ## Rebalance

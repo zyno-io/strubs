@@ -445,6 +445,8 @@ async function startVerify(volumeId?: number): Promise<void> {
       } catch {
         // Ignore error reading response body
       }
+      // The refusal is usually about a drive's state, so show that state too.
+      await refreshVolumes();
       throw new Error(msg);
     }
     // A 200 can still mean "no": frozen, or busy with a run that doesn't cover this request.
@@ -452,7 +454,7 @@ async function startVerify(volumeId?: number): Promise<void> {
     if (result.accepted === false) {
       throw new Error(maintenanceFrozen.value
         ? 'Verify not started: maintenance is frozen.'
-        : 'Verify not started: another verify is already running or queued. Wait for it to finish, or stop it first.');
+        : 'Verify not started: another verify is already running or queued. Let it finish first, or stop it on the Maintenance tab, which loses its progress.');
     }
     await fetchVerifyStatus();
     await fetchVerifyRuns();
@@ -469,7 +471,7 @@ async function startVerify(volumeId?: number): Promise<void> {
 // reflects the real running state. Button stays in "Stopping..." meanwhile.
 async function stopVerify(): Promise<void> {
   if (stopRequested.value) return;
-  if (!confirm('Stop the running verify job?')) return;
+  if (!confirm('Stop the verify job? Its progress is lost: the next one starts from the beginning.')) return;
   stopRequested.value = true;
   apiFetch(`${apiBaseUrl}/$/verify-volumes`, { method: 'DELETE' }).catch(() => {});
 }
@@ -536,9 +538,19 @@ const verifyScopeLabel = computed<string>(() => {
   return 'Full scrub';
 });
 
-// Verify never reads a drive that is marked unhealthy. Say so, or a run that skipped it looks like a pass.
-const verifySkippedVolumes = computed<VolumeStatus[]>(() =>
-  volumes.value.filter(volume => volume.isEnabled && volume.isHealthy === false));
+// Verify does not read these drives, as things stand now. Say so, or a run that skipped one looks like a pass.
+// During a targeted run only its own targets matter.
+const verifySkippedVolumes = computed<Array<{ id: number; label: string }>>(() => {
+  const status = verifyStatus.value;
+  const targets = status?.running || status?.waiting ? status.volumeIds ?? [] : [];
+  return volumes.value
+    .filter(volume => volume.isEnabled && (!volume.isStarted || volume.isHealthy === false))
+    .filter(volume => targets.length === 0 || targets.includes(volume.id))
+    .map(volume => ({
+      id: volume.id,
+      label: `vol ${volume.id}${volume.label ? ` (${volume.label})` : ''}: ${volume.isStarted ? 'unhealthy' : 'offline'}`
+    }));
+});
 
 const verifyTargetVolumes = computed<Array<{ id: number; label: string }>>(() => {
   const ids = verifyStatus.value?.volumeIds ?? [];
@@ -836,6 +848,18 @@ async function fetchData(): Promise<void> {
   }
   void fetchStorageStats();
   void fetchEncryptionStatus();
+}
+
+// Quietly re-read the volumes. The server changes them on its own (the health monitor can mark a drive
+// unhealthy at any time), and the drive menu is only right if this is current.
+async function refreshVolumes(): Promise<void> {
+  try {
+    const res = await apiFetch(`${apiBaseUrl}/$/volumes`);
+    if (!res.ok) return;
+    volumes.value = (await res.json() as VolumeStatus[]).filter(v => !v.isDeleted);
+  } catch {
+    // Ignore transient polling errors
+  }
 }
 
 // Refresh block devices by calling the reload endpoint
@@ -2140,7 +2164,7 @@ function startApp(): void {
   if (verifyPollTimer === null)
     verifyPollTimer = setInterval(() => { fetchVerifyStatus(); fetchFreezeStatus(); fetchRebalanceStatus(); }, 3000);
   if (storageStatsPollTimer === null)
-    storageStatsPollTimer = setInterval(fetchStorageStats, 10000);
+    storageStatsPollTimer = setInterval(() => { fetchStorageStats(); refreshVolumes(); }, 10000);
   // Slower poll: bucket activity counters and credential last-used don't need a 3s cadence, and the
   // counts are served from a server-side cache so this is cheap.
   if (accessPollTimer === null) {
@@ -2622,7 +2646,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="btn danger"
-                  :disabled="!verifyStatus?.running || stopRequested"
+                  :disabled="!(verifyStatus?.running || verifyStatus?.waiting) || stopRequested"
                   @click="stopVerify"
                 >
                   <i class="fa-solid fa-stop" aria-hidden="true"></i>
@@ -2663,9 +2687,9 @@ onUnmounted(() => {
               </span>
             </div>
             <div v-if="verifySkippedVolumes.length > 0" class="card-section tag-line">
-              <span class="tag-line-label">Skipped (marked unhealthy):</span>
-              <span v-for="volume in verifySkippedVolumes" :key="volume.id" class="tag danger">
-                vol {{ volume.id }}<template v-if="volume.label"> ({{ volume.label }})</template>
+              <span class="tag-line-label">Verify will skip:</span>
+              <span v-for="entry in verifySkippedVolumes" :key="entry.id" class="tag danger">
+                {{ entry.label }}
               </span>
             </div>
             <div v-if="verifyVolumeErrors.length > 0" class="card-section tag-line">
