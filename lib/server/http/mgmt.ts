@@ -199,6 +199,12 @@ const log = createLogger('mgmt');
 // enough to justify re-scanning 3.5M documents on every UI poll.
 const BUCKET_STATS_TTL_MS = 60_000;
 
+class RequestAbortedError extends HttpBadRequestError {
+    constructor() {
+        super('request aborted');
+    }
+}
+
 export class HttpMgmt {
     private static readonly routes: RouteDefinition[] = HttpMgmt.createRoutes();
 
@@ -1140,7 +1146,7 @@ export class HttpMgmt {
     // before the next thing starts writing to them.
     private static async handleRecoverFleetRequest(req: HttpRequest): Promise<FleetRecoverySummary> {
         type Body = { force?: boolean; recoveryPassphrase?: string };
-        const body = await this.parseJsonBody<Body>(req).catch(() => ({} as Body));
+        const body = await this.parseOptionalJsonBody<Body>(req);
 
         const recoveryPassphrase = typeof body?.recoveryPassphrase === 'string' && body.recoveryPassphrase
             ? body.recoveryPassphrase
@@ -1168,8 +1174,7 @@ export class HttpMgmt {
     // honest account of what is actually still there. So it tells you, and changes nothing, until you say
     // otherwise.
     private static async handleRestoreRequest(req: HttpRequest): Promise<RestoreSummary & { applied: boolean }> {
-        const body = await this.parseJsonBody<{ apply?: boolean; force?: boolean }>(req)
-            .catch(() => ({} as { apply?: boolean; force?: boolean }));
+        const body = await this.parseOptionalJsonBody<{ apply?: boolean; force?: boolean }>(req);
         const apply = body?.apply === true;
 
         try {
@@ -2609,12 +2614,28 @@ export class HttpMgmt {
         }
     }
 
+    // For commands whose defaults are safe, where a missing or malformed body means "use the defaults". A client that
+    // left did not ask for the defaults.
+    private static async parseOptionalJsonBody<T>(req: HttpRequest): Promise<T> {
+        try {
+            return await this.parseJsonBody<T>(req);
+        }
+        catch (err) {
+            if (err instanceof RequestAbortedError)
+                throw err;
+            return {} as T;
+        }
+    }
+
     // Management request bodies are small JSON documents. Cap the buffer so an unauthenticated caller
     // (login is auth-exempt) cannot exhaust memory by streaming an unbounded body.
     private static readonly MAX_BODY_BYTES = 64 * 1024;
 
     private static readRequestBody(req: HttpRequest): Promise<Buffer> {
         return new Promise((resolve, reject) => {
+            // The client left while the request was being authenticated, so none of the events below will come.
+            if (req.destroyed)
+                return reject(new RequestAbortedError());
             const chunks: Buffer[] = [];
             let total = 0;
             req.on('data', chunk => {
@@ -2628,7 +2649,7 @@ export class HttpMgmt {
             });
             req.on('end', () => resolve(Buffer.concat(chunks)));
             req.on('error', reject);
-            req.on('aborted', () => reject(new HttpBadRequestError('request aborted')));
+            req.on('aborted', () => reject(new RequestAbortedError()));
         });
     }
 

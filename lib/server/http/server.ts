@@ -82,11 +82,11 @@ export class HttpServer {
     private readonly _managementRoute: RouteHandler;
     private readonly deps: HttpServerDependencies;
     private _stopping = false;
-    // Connections that can carry requests, and the number of unfinished responses on each busy one.
+    // Connections that can carry requests, and the unfinished responses on each busy one.
     private readonly _clients = new Set<Socket>();
-    private readonly _openResponses = new Map<Socket, number>();
-    // TLS only: the TCP connections underneath, which include any that never complete a handshake.
-    private readonly _tcpSockets = new Set<Socket>();
+    private readonly _openResponses = new Map<Socket, Set<HttpResponse>>();
+    // TLS only: TCP connections that have not completed a handshake, by remote address.
+    private readonly _handshaking = new Map<string, Socket>();
     // A handler can outlive its connection: an upload can still be committing after the client has gone.
     private _activeHandlers = 0;
     private _onHandlersDone: (() => void) | null = null;
@@ -104,11 +104,21 @@ export class HttpServer {
         this._server.on('close', this._handleHttpClose.bind(this));
         this._server.on('request', this._trackHttpRequest.bind(this));
         if (this._server instanceof https.Server) {
-            this._server.on('secureConnection', socket => this._trackSocket(this._clients, socket));
-            this._server.on('connection', socket => this._trackSocket(this._tcpSockets, socket));
+            this._server.on('connection', (socket: Socket) => {
+                const remote = `${socket.remoteAddress} ${socket.remotePort}`;
+                this._handshaking.set(remote, socket);
+                socket.once('close', () => {
+                    if (this._handshaking.get(remote) === socket)
+                        this._handshaking.delete(remote);
+                });
+            });
+            this._server.on('secureConnection', (socket: Socket) => {
+                this._handshaking.delete(`${socket.remoteAddress} ${socket.remotePort}`);
+                this._trackClient(socket);
+            });
         }
         else
-            this._server.on('connection', socket => this._trackSocket(this._clients, socket));
+            this._server.on('connection', (socket: Socket) => this._trackClient(socket));
 
         this._routes = {
             GET: this._handleHttpGetRequest.bind(this),
@@ -160,16 +170,13 @@ export class HttpServer {
                 socket.destroy();
         }
 
-        const graceTimer = setTimeout(() => {
-            log('closing %d connection(s) still open %dms after stop', Math.max(this._clients.size, this._tcpSockets.size), graceMs);
-            for (const socket of [...this._clients, ...this._tcpSockets])
-                socket.destroy();
-        }, graceMs);
+        // Repeats, because a connection spared the first time can turn out to have a client that does not read.
+        const graceTimer = setInterval(() => this._closeStragglers(), graceMs);
         try {
             await closed;
         }
         finally {
-            clearTimeout(graceTimer);
+            clearInterval(graceTimer);
         }
 
         if (this._activeHandlers) {
@@ -178,20 +185,37 @@ export class HttpServer {
         }
     }
 
-    private _trackSocket(sockets: Set<Socket>, socket: Socket): void {
-        sockets.add(socket);
-        socket.once('close', () => sockets.delete(socket));
+    private _closeStragglers(): void {
+        const stragglers = [...this._clients].filter(socket => !this._isAwaitingAnswer(socket)).concat(...this._handshaking.values());
+        if (stragglers.length)
+            log('closing %d connection(s) still open after the grace period', stragglers.length);
+        for (const socket of stragglers)
+            socket.destroy();
+    }
+
+    // The client has sent everything and the handler has not answered yet. stop() waits for the handler anyway, so
+    // cutting the connection saves no time, and would report a failure for an upload that is about to succeed.
+    private _isAwaitingAnswer(socket: Socket): boolean {
+        return [...this._openResponses.get(socket) ?? []].some(res => res.req.complete && !res.headersSent);
+    }
+
+    private _trackClient(socket: Socket): void {
+        this._clients.add(socket);
+        socket.once('close', () => {
+            this._clients.delete(socket);
+            // A response that was still queued behind another one may never get its own 'close'.
+            this._openResponses.delete(socket);
+        });
     }
 
     private async _trackHttpRequest(req: http.IncomingMessage, res: HttpResponse): Promise<void> {
         const { socket } = req;
-        this._openResponses.set(socket, (this._openResponses.get(socket) ?? 0) + 1);
+        const open = this._openResponses.get(socket) ?? new Set<HttpResponse>();
+        this._openResponses.set(socket, open.add(res));
         res.once('close', () => {
-            const remaining = (this._openResponses.get(socket) ?? 1) - 1;
-            if (remaining) {
-                this._openResponses.set(socket, remaining);
+            open.delete(res);
+            if (open.size)
                 return;
-            }
             this._openResponses.delete(socket);
             // Do not wait for the client to hang up, or to send another request.
             if (this._stopping)

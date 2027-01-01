@@ -677,6 +677,25 @@ describe('ObjectGetRequest', () => {
         expect(fileObjectBehavior.close).toHaveBeenCalled();
     });
 
+    // A response queued behind another on the same connection never closes when the client leaves.
+    it('closes files when only the request reports that the client left', async () => {
+        const req = buildRequest();
+        const request = new ObjectGetRequest(7, createObjectRecord(), req as any, buildResponse() as any);
+        const promise = request.process();
+        await waitForAsync();
+        req.emit('aborted');
+        await promise;
+        expect(fileObjectBehavior.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('closes files when the request was aborted before they opened', async () => {
+        const req = Object.assign(buildRequest(), { aborted: true });
+        const res = buildResponse();
+        await new ObjectGetRequest(7, createObjectRecord(), req as any, res as any).process();
+        expect(fileObjectBehavior.close).toHaveBeenCalledTimes(1);
+        expect(res.headersSent).toBe(false);
+    });
+
     it('ignores connection close events after the transfer completes', async () => {
         const record = createObjectRecord();
         const req = buildRequest();

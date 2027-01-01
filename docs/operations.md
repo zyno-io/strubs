@@ -59,7 +59,7 @@ cd ui && npx vite build          # -> ui/dist/  (only if the UI changed)
 systemctl restart strubs
 ```
 
-> **Restarting is safe, but not free.** It usually takes a few seconds. Open connections, such as an admin page left open in a browser, are closed after at most 5 seconds, but a request still being processed is waited for. STRUBS unmounts its volumes on shutdown, so a restart will fail to unmount cleanly if anything else holds a file open on them (an `rsync`, a script). In-flight relocations are aborted (`IOABORT`) — safe, because a slice is only removed from its source *after* the copy is verified and the reference flipped — but they'll need to be redone. Long-running jobs (scrub, drain, rebalance) checkpoint their progress and resume automatically on boot.
+> **Restarting is safe, but not free.** It usually takes a few seconds. Open connections, such as an admin page left open in a browser, are closed within about 5 seconds, but work still in progress is waited for. STRUBS unmounts its volumes on shutdown, so a restart will fail to unmount cleanly if anything else holds a file open on them (an `rsync`, a script). In-flight relocations are aborted (`IOABORT`) — safe, because a slice is only removed from its source *after* the copy is verified and the reference flipped — but they'll need to be redone. Long-running jobs (scrub, drain, rebalance) checkpoint their progress and resume automatically on boot.
 
 ### What STRUBS needs from the host
 

@@ -334,6 +334,19 @@ const createRequest = (method: string, url: string, body?: unknown): HttpRequest
 
 const nullResponse = {} as HttpResponse;
 
+describe('a client that leaves before its request body is read', () => {
+    // It can leave while its token is being checked. No event comes after that, and a handler that never
+    // finishes holds up the next shutdown. It did not ask for a restore or a recovery with default options either.
+    it.each(['/$/notify/test', '/$/restore', '/$/recover-fleet'])('ends POST %s', async url => {
+        const req = Object.assign(createRequest('POST', url), { destroyed: true });
+        req.removeAllListeners();
+        req.emit = () => false;
+        const result = HttpMgmt.handle(1, req, nullResponse).then(() => 'completed', err => (err as Error).message);
+        const timeout = new Promise(resolve => setTimeout(() => resolve('still waiting'), 500));
+        expect(await Promise.race([result, timeout])).toBe('request aborted');
+    });
+});
+
 describe('HttpMgmt.handle', () => {
     it('POST /$/notify/test delivers a test notification and reports transports', async () => {
         const response = await HttpMgmt.handle(

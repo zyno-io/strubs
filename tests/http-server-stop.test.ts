@@ -11,7 +11,8 @@ vi.mock('../lib/log', () => ({ createLogger: () => Object.assign(vi.fn(), { erro
 vi.mock('../lib/database', () => ({ database: {} }));
 vi.mock('../lib/server/http/object-authz', () => ({ authorizeObjectRequest: async () => ({ allow: true }) }));
 vi.mock('../lib/server/http/helpers', () => ({ HttpHelpers: { getObjectMeta: async () => ({ id: 'file', isFile: true, size: 1, dataVolumes: [1], parityVolumes: [], chunkSize: 1 }) } }));
-vi.mock('../lib/server/http/mgmt', () => ({ HttpMgmt: { handle: async () => ({ ok: true }) } }));
+const { mgmtHandle } = vi.hoisted(() => ({ mgmtHandle: vi.fn(async (): Promise<unknown> => ({ ok: true })) }));
+vi.mock('../lib/server/http/mgmt', () => ({ HttpMgmt: { handle: mgmtHandle } }));
 
 import { HttpServer } from '../lib/server/http/server';
 
@@ -120,7 +121,7 @@ describe('HttpServer.stop', () => {
         expect(client.received.endsWith('firstfinal')).toBe(true);
     });
 
-    it('cuts a response the client is not reading once the grace period is over', async () => {
+    it('cuts a response that is still unfinished once the grace period is over', async () => {
         const started = gate();
         const { server, port } = await startObjectServer(async res => {
             res.writeHead(200);
@@ -144,7 +145,7 @@ describe('HttpServer.stop', () => {
     });
 
     it('waits for work that outlives its connection', async () => {
-        // An upload can still be committing when its client is cut off. Its journal and volumes must stay up.
+        // An upload can still be committing after its client has gone. Its journal and volumes must stay up.
         const started = gate();
         const commit = gate();
         const { server, port } = await startObjectServer(async () => {
@@ -155,11 +156,31 @@ describe('HttpServer.stop', () => {
         client.socket.write(GET);
         await started.opened;
 
+        client.socket.destroy();
         const stopped = server.stop(100);
-        expect(await settlesWithin(client.closed, 2000)).toBe(true);
-        expect(await settlesWithin(stopped, 300)).toBe(false);
+        expect(await settlesWithin(stopped, 400)).toBe(false);
         commit.open();
         expect(await settlesWithin(stopped, 2000)).toBe(true);
+    });
+
+    it('still answers a client whose request takes longer than the grace period', async () => {
+        const started = gate();
+        const commit = gate();
+        mgmtHandle.mockImplementation(async () => {
+            started.open();
+            await commit.opened;
+            return { committed: true };
+        });
+        const { server, port } = await startAdminServer();
+        const client = await connectTls(port);
+        client.socket.write(ADMIN_GET);
+        await started.opened;
+
+        const stopped = server.stop(100);
+        expect(await settlesWithin(client.closed, 400)).toBe(false);
+        commit.open();
+        expect(await settlesWithin(Promise.all([stopped, client.closed]), 2000)).toBe(true);
+        expect(client.received).toContain('"committed":true');
     });
 
     it('reports an error when it is not running', async () => {

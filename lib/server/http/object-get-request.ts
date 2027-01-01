@@ -50,7 +50,8 @@ export class ObjectGetRequest {
 
             // The client can leave while the slices are opening. 'close' has already fired by then, so the
             // listener below would never run and the slices would stay open for good.
-            if (this.response.destroyed) {
+            // A response queued behind another on the same connection gets neither: only the request is aborted.
+            if (this.response.destroyed || this.request.aborted) {
                 this.logger('request for ' + this.request.url + ' canceled before file was opened');
                 await this._closeObject(object);
                 return;
@@ -75,6 +76,7 @@ export class ObjectGetRequest {
                 const cleanup = (): void => {
                     object.removeListener('error', handleError);
                     object.removeListener('end', handleEnd);
+                    this.request.removeListener('aborted', handleCancel);
                 };
 
                 const handleError = (err: Error): void => {
@@ -94,12 +96,16 @@ export class ObjectGetRequest {
                 object.on('end', handleEnd);
                 object.pipe(this.response);
 
-                this.response.on('close', () => {
+                const handleCancel = (): void => {
                     if (isComplete) return;
+                    isComplete = true;
                     cleanup();
                     this.logger('request for ' + this.request.url + ' canceled before file completed');
                     void this._closeObject(object).then(resolve);
-                });
+                };
+
+                this.response.on('close', handleCancel);
+                this.request.on('aborted', handleCancel);
             });
         }
 
