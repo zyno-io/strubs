@@ -91,7 +91,7 @@ All of them are gated by the [maintenance freeze](configuration.md#the-maintenan
 
 | Job | What it does |
 |---|---|
-| **Verify (scrub)** | Rolling verification of every object. `light` checks slice existence and headers; `full` reads and checksums every chunk *and* recomputes parity to compare with what's stored. Quarterly by default; a full pass on a large array takes weeks. |
+| **Verify (scrub)** | Rolling verification of every object. `light` checks slice existence and headers; `full` reads and checksums every chunk. Neither recomputes parity; the per-object verify does. Quarterly by default; a full pass on a large array takes weeks. |
 | **Repair worker** | Consumes faults. Re-verifies the slice (a clean result means it was transient), and if it's genuinely bad, rebuilds it from parity — gated on the whole-object MD5. |
 | **Drain** | Relocates *every* slice off one volume so the disk can be pulled. Works even on an offline disk, by reconstructing rather than copying. |
 | **Rebalance** | Levels fill across the fleet after disks are added or removed. Sheds the biggest objects first, since byte mass concentrates in a small minority of large objects and every move costs the same fixed latency. |

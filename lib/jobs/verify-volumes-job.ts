@@ -172,6 +172,8 @@ export class VerifyVolumesJob {
     private volumeFilter: Set<number> | null = null;
     private startGuard = false;
     private waitingForRebalance = false;
+    // What the waiting run will cover, so its status describes it rather than a full scrub.
+    private queuedRun: { volumeIds: number[] | null; mode: VerifyMode; totalErrors: number } = { volumeIds: null, mode: 'full', totalErrors: 0 };
     private blockedByRebalance = false;
     private progress = {
         objectsVerified: 0,
@@ -212,7 +214,7 @@ export class VerifyVolumesJob {
                 const persistedMode = await this.loadPersistedMode();
                 const restoredCount = await this.getResumedObjectsVerified(existing, persistedFilter);
                 const accepted = this.filterCoversRequest(persistedFilter, requestedFilter);
-                if (this.deferForRebalance())
+                if (this.deferForRebalance(persistedFilter, persistedMode))
                     return { startedAt: existing, accepted, deferred: true };
                 this.launch(existing, true, persistedFilter, restoredCount, persistedCursorId, persistedMode);
                 return { startedAt: existing, accepted };
@@ -232,7 +234,7 @@ export class VerifyVolumesJob {
                 trigger: options?.trigger ?? { source: 'manual' }
             });
             // Persisted above, so the request is not lost — the rebalance resumes it when it finishes.
-            if (this.deferForRebalance())
+            if (this.deferForRebalance(requestedFilter, requestedMode))
                 return { startedAt, accepted: true, deferred: true };
             this.launch(startedAt, false, requestedFilter, 0, null, requestedMode);
             return { startedAt, accepted: true };
@@ -254,12 +256,12 @@ export class VerifyVolumesJob {
             const existing = await this.deps.runtimeConfig.get('verifyStartedAt');
             if (typeof existing !== 'string' || !existing.length)
                 return;
-            if (this.deferForRebalance())
-                return; // state stays persisted; the rebalance calls back here when it finishes
-            this.log('resuming verify job started at %s', existing);
             const persistedFilter = await this.loadPersistedVolumeFilter();
             const persistedCursorId = await this.loadPersistedCursorId();
             const persistedMode = await this.loadPersistedMode();
+            if (this.deferForRebalance(persistedFilter, persistedMode))
+                return; // state stays persisted; the rebalance calls back here when it finishes
+            this.log('resuming verify job started at %s', existing);
             const restoredCount = await this.getResumedObjectsVerified(existing, persistedFilter);
             this.launch(existing, true, persistedFilter, restoredCount, persistedCursorId, persistedMode);
         }
@@ -276,6 +278,11 @@ export class VerifyVolumesJob {
         this.blockedByRebalance = true;
         if (this.isRunning()) {
             this.log('rebalance starting: pausing verify (its cursor is preserved)');
+            this.queuedRun = {
+                volumeIds: this.volumeFilter ? Array.from(this.volumeFilter) : null,
+                mode: this.currentMode,
+                totalErrors: this.progress.errors.total
+            };
             await this.stop({ preserveState: true });
             this.waitingForRebalance = true; // paused mid-run -> it is queued, not finished
         }
@@ -289,9 +296,10 @@ export class VerifyVolumesJob {
 
     // Hold the run back while a rebalance is in flight. The caller has already persisted the request,
     // so this only decides whether to launch NOW. Returns true when the run was deferred.
-    private deferForRebalance(): boolean {
+    private deferForRebalance(volumeIds: number[] | null, mode: VerifyMode): boolean {
         if (!this.blockedByRebalance)
             return false;
+        this.queuedRun = { volumeIds, mode, totalErrors: 0 };
         this.waitingForRebalance = true;
         this.log('rebalance in progress: verify queued, will start when the rebalance finishes');
         return true;
@@ -306,6 +314,17 @@ export class VerifyVolumesJob {
             if (this.waitingForRebalance && !options?.preserveState) {
                 this.log('stop requested: discarding the verify queued behind the rebalance');
                 this.waitingForRebalance = false;
+                const queuedStartedAt = await this.deps.runtimeConfig.get('verifyStartedAt');
+                if (typeof queuedStartedAt === 'string' && queuedStartedAt.length) {
+                    // It was recorded as running when it was requested. Close that record, or it says so forever.
+                    const objectsVerified = await this.getResumedObjectsVerified(queuedStartedAt, this.queuedRun.volumeIds);
+                    await this.deps.database.recordVerifyRunFinish(queuedStartedAt, {
+                        finishedAt: new Date().toISOString(),
+                        status: 'stopped',
+                        objectsVerified,
+                        totalErrors: this.queuedRun.totalErrors
+                    }).catch(err => this.log.error('failed to record verify run stop for %s: %s', queuedStartedAt, err instanceof Error ? err.message : String(err)));
+                }
                 await this.clearPersistedRun();
             }
             return;
@@ -411,10 +430,8 @@ export class VerifyVolumesJob {
     }
 
     getStatus(): VerifyVolumesStatus {
-        const volumeIds = this.volumeFilter
-            ? Array.from(this.volumeFilter).sort((a, b) => a - b)
-            : [];
         const waiting = !this.isRunning() && this.waitingForRebalance;
+        const volumeIds = Array.from((waiting ? this.queuedRun.volumeIds : this.volumeFilter) ?? []).sort((a, b) => a - b);
         return {
             running: this.isRunning(),
             startedAt: this.startedAt,
@@ -422,7 +439,7 @@ export class VerifyVolumesJob {
             errors: this.progress.errors,
             concurrency: this.currentConcurrency,
             scope: volumeIds.length ? 'targeted' : 'full',
-            mode: this.currentMode,
+            mode: waiting ? this.queuedRun.mode : this.currentMode,
             volumeIds,
             waiting,
             waitingFor: waiting ? 'rebalance' : null

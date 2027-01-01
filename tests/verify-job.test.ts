@@ -115,10 +115,14 @@ describe('VerifyVolumesJob', () => {
             const job = new VerifyVolumesJob(deps);
 
             await job.pauseForRebalance();
-            await job.start();
-            expect(job.getStatus().waiting).toBe(true);
+            const { startedAt } = await job.start({ volumeIds: [2], mode: 'light' });
+            expect(job.getStatus()).toMatchObject({ waiting: true, scope: 'targeted', mode: 'light', volumeIds: [2] });
 
+            deps.runtimeConfig.get.mockResolvedValue(startedAt);
             await job.stop();
+
+            // Otherwise the history shows it as running forever.
+            expect(deps.database.recordVerifyRunFinish).toHaveBeenCalledWith(startedAt, expect.objectContaining({ status: 'stopped' }));
 
             expect(job.getStatus()).toMatchObject({ waiting: false, waitingFor: null });
             expect(deps.runtimeConfig.delete.mock.calls.map(c => c[0])).toContain('verifyStartedAt');
