@@ -99,7 +99,7 @@ The other side of the trade, stated plainly:
 | **Erasure coding** | Reed–Solomon, 4+2 by default and configurable. Any 2 of 6 slices can be lost. |
 | **Self-healing** | Damaged slices are detected, rebuilt from parity, and written back to healthy disks automatically. |
 | **Verified reconstruction** | Every rebuild is gated on the whole-object MD5. A reconstruction that doesn't reproduce the original is refused, not committed. |
-| **Background scrub** | Rolling verification of every chunk of every slice — including recomputing parity, which is the only way to catch parity that is silently wrong. |
+| **Background scrub** | Rolling verification of every chunk of every slice. A separate per-object verify also recomputes parity, which is the only way to catch parity that is silently wrong. |
 | **Health monitoring** | SMART polling, plus a watcher that reads kernel and smartd logs and turns a reported disk error into a targeted verification of that drive. |
 | **Hot-plug aware** | Disks that appear, vanish, or come back under a different kernel name are reconciled automatically. |
 | **Drive replacement** | Drain a disk — every slice relocated, every reference rewritten — then pull it. No data loss, no downtime. |

@@ -131,7 +131,9 @@ export class IOManager {
     async updateVolumeFlags(id: number, changes: { isEnabled?: boolean; isReadOnly?: boolean; isDeleted?: boolean; isHealthy?: boolean; isDraining?: boolean; label?: string | null; comment?: string | null }): Promise<void> {
         await this.reloadBlockDevices();
         await this.deps.volumeFleet.updateVolumeFlags(id, changes, this._onlineDevices);
-        if (changes.isEnabled === true || changes.isDeleted === false)
+        // Healthy/read-only count too: repairs blocked on an unwritable target can run as soon as it is writable,
+        // and until they do, the health monitor still sees the old faults and may degrade the volume again.
+        if (changes.isEnabled === true || changes.isDeleted === false || changes.isHealthy === true || changes.isReadOnly === false)
             this.deps.repairWorker.wake(`volume ${id} availability changed`);
         this.refreshBootstrapManifest();
     }

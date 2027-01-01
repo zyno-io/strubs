@@ -178,6 +178,23 @@ export class RemediationService {
         return removed;
     }
 
+    // Every chunk of this slice was just read and checksummed without error, so an old fault on it is stale.
+    // Without this, a drive that verified clean kept its fault count, and the health monitor degraded it again.
+    // Left alone: what a slice read cannot judge (wrong parity, a rebuild that did not match the object),
+    // anything reported after the read began, and a repair in progress, which still has a result to record.
+    async clearVerifiedFault(slice: Pick<SliceFaultInput, 'objectId' | 'sliceIndex' | 'volumeId'>, readStartedAt: number): Promise<boolean> {
+        const key = faultKey(slice);
+        const fault = this.faults.get(key);
+        if (!fault || fault.code === 'EPARITY' || fault.lastSeen >= readStartedAt)
+            return false;
+        if (fault.repairBlockedReason === 'reconstruction-mismatch' || fault.repairBlockedReason === 'unrecoverable')
+            return false;
+        if (fault.repairStatus === 'pending' && fault.lastRepairAttemptAt !== undefined && fault.lastRepairError === undefined)
+            return false;
+        this.log('clearing slice fault %s: the slice verified clean', key);
+        return this.clearFault(key);
+    }
+
     private persist(fault: SliceFault): Promise<void> {
         // Snapshot the mutable in-memory fault so the queued write reflects the
         // values at this occurrence, not whatever they become later.
@@ -229,8 +246,12 @@ export class RemediationService {
         if (existing) {
             existing.lastSeen = now;
             existing.count += 1;
-            existing.code = input.code ?? existing.code;
-            existing.message = input.message ?? existing.message;
+            // Wrong parity reads back clean, so a later read error must not relabel it: a clean read would then
+            // clear the only record of it. The repair worker clears it, because its check includes parity.
+            if (existing.code !== 'EPARITY') {
+                existing.code = input.code ?? existing.code;
+                existing.message = input.message ?? existing.message;
+            }
             existing.repairStatus ??= 'pending';
             return existing;
         }

@@ -41,7 +41,8 @@ const createDeps = () => {
     };
 
     const remediationService = {
-        reportSliceFault: vi.fn()
+        reportSliceFault: vi.fn(),
+        clearVerifiedFault: vi.fn().mockResolvedValue(false)
     };
 
     return {
@@ -114,10 +115,14 @@ describe('VerifyVolumesJob', () => {
             const job = new VerifyVolumesJob(deps);
 
             await job.pauseForRebalance();
-            await job.start();
-            expect(job.getStatus().waiting).toBe(true);
+            const { startedAt } = await job.start({ volumeIds: [2], mode: 'light' });
+            expect(job.getStatus()).toMatchObject({ waiting: true, scope: 'targeted', mode: 'light', volumeIds: [2] });
 
+            deps.runtimeConfig.get.mockResolvedValue(startedAt);
             await job.stop();
+
+            // Otherwise the history shows it as running forever.
+            expect(deps.database.recordVerifyRunFinish).toHaveBeenCalledWith(startedAt, expect.objectContaining({ status: 'stopped' }));
 
             expect(job.getStatus()).toMatchObject({ waiting: false, waitingFor: null });
             expect(deps.runtimeConfig.delete.mock.calls.map(c => c[0])).toContain('verifyStartedAt');
@@ -743,6 +748,77 @@ describe('VerifyVolumesJob', () => {
         expect(deps.runtimeConfig.set).toHaveBeenCalledWith('verifyCursorId', record.id);
         expect(deps.runtimeConfig.set).not.toHaveBeenCalledWith('lastVerify', expect.anything());
         expect(deps.runtimeConfig.delete.mock.calls.map(call => call[0])).toEqual(expect.arrayContaining(['verifyStartedAt', 'verifyVolumeIds', 'verifyCursorId']));
+    });
+
+    it('reports which volumes a verify would skip, and why', () => {
+        const deps = createDeps();
+        const volumes: Record<number, unknown> = {
+            1: { isReadable: true, isHealthy: true, isEnabled: true, isDeleted: false },
+            2: { isReadable: true, isHealthy: false, isEnabled: true, isDeleted: false },
+            3: { isReadable: false, isHealthy: true, isEnabled: true, isDeleted: false },
+            4: { isReadable: false, isHealthy: true, isEnabled: false, isDeleted: false },
+            5: { isReadable: false, isHealthy: false, isEnabled: false, isDeleted: true }
+        };
+        deps.ioManager.getVolume.mockImplementation((id: number) => volumes[id] as any);
+        deps.ioManager.getVolumeEntries.mockReturnValue(Object.entries(volumes).map(([id, volume]) => [Number(id), volume]) as any);
+        const job = new VerifyVolumesJob(deps);
+
+        expect(job.getSkippedVolumes([1])).toEqual([]);
+        expect(job.getSkippedVolumes([1, 2, 3, 4, 5, 6])).toEqual([
+            { volumeId: 2, reason: 'unhealthy' },
+            { volumeId: 3, reason: 'offline' },
+            { volumeId: 4, reason: 'disabled' },
+            { volumeId: 5, reason: 'deleted' },
+            { volumeId: 6, reason: 'unknown' }
+        ]);
+        // For the whole fleet, drives the operator switched off or removed are not worth reporting.
+        expect(job.getSkippedVolumes(null)).toEqual([
+            { volumeId: 2, reason: 'unhealthy' },
+            { volumeId: 3, reason: 'offline' }
+        ]);
+    });
+
+    const faultRecord = {
+        id: 'faulty', size: 1, dataVolumes: [1, 2], parityVolumes: [], chunkSize: 1,
+        dataSliceVolumeIds: [1, 2], paritySliceVolumeIds: [], unavailableSlices: [], damagedSlices: [],
+        isFile: true, name: 'file', md5: null
+    };
+
+    it.each([
+        ['full', [[{ objectId: 'faulty', sliceIndex: 0, volumeId: 1 }, expect.any(Number)]]],
+        ['light', []]
+    ] as const)('in %s mode, clears old faults only for slices whose contents read back clean', async (mode, expected) => {
+        const deps = createDeps();
+        deps.runtimeConfig.get.mockResolvedValueOnce(null);
+        deps.database.findObjectsNeedingVerification.mockResolvedValueOnce([faultRecord]).mockResolvedValueOnce([]);
+        deps.fileObjectService.load.mockResolvedValue({} as any);
+        deps.createSliceVerifier.mockReturnValue({
+            verifySlice: vi.fn(async (index: number) => {
+                if (index === 1)
+                    throw Object.assign(new Error('bad chunk'), { code: 'ECHECKSUM', sliceIndex: 1, volumeId: 2 });
+            })
+        });
+
+        const job = new VerifyVolumesJob(deps);
+        await job.start({ mode });
+        await (job as unknown as { running: Promise<void> | null }).running;
+
+        expect(deps.remediationService.clearVerifiedFault.mock.calls).toEqual(expected);
+    });
+
+    it('does not record a targeted run as completed when its volume became unhealthy', async () => {
+        const deps = createDeps();
+        deps.runtimeConfig.get.mockResolvedValueOnce(null);
+        deps.ioManager.getVolume.mockReturnValue({ setVerifyErrors: vi.fn(), verifyErrors: { checksum: 0, total: 0 }, isReadable: true, isHealthy: false, isEnabled: true } as any);
+
+        const job = new VerifyVolumesJob(deps);
+        await job.start({ volumeIds: [1] });
+        await (job as unknown as { running: Promise<void> | null }).running;
+
+        expect(deps.database.recordVerifyRunFinish).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+            status: 'stopped',
+            objectsVerified: 0
+        }));
     });
 
     it('preserves unrelated slice errors during targeted verification', async () => {

@@ -47,6 +47,12 @@ export type VerifyVolumesStatus = {
     waitingFor: 'rebalance' | null;
 };
 
+// A volume this job will not read, and why.
+export type VerifySkippedVolume = {
+    volumeId: number;
+    reason: 'unknown' | 'deleted' | 'disabled' | 'offline' | 'unhealthy';
+};
+
 type VerifyVolumesObjectResult = {
     checksumErrors: number;
     totalErrors: number;
@@ -166,6 +172,8 @@ export class VerifyVolumesJob {
     private volumeFilter: Set<number> | null = null;
     private startGuard = false;
     private waitingForRebalance = false;
+    // What the waiting run will cover, so its status describes it rather than a full scrub.
+    private queuedRun: { volumeIds: number[] | null; mode: VerifyMode; totalErrors: number } = { volumeIds: null, mode: 'full', totalErrors: 0 };
     private blockedByRebalance = false;
     private progress = {
         objectsVerified: 0,
@@ -206,7 +214,7 @@ export class VerifyVolumesJob {
                 const persistedMode = await this.loadPersistedMode();
                 const restoredCount = await this.getResumedObjectsVerified(existing, persistedFilter);
                 const accepted = this.filterCoversRequest(persistedFilter, requestedFilter);
-                if (this.deferForRebalance())
+                if (this.deferForRebalance(persistedFilter, persistedMode))
                     return { startedAt: existing, accepted, deferred: true };
                 this.launch(existing, true, persistedFilter, restoredCount, persistedCursorId, persistedMode);
                 return { startedAt: existing, accepted };
@@ -226,7 +234,7 @@ export class VerifyVolumesJob {
                 trigger: options?.trigger ?? { source: 'manual' }
             });
             // Persisted above, so the request is not lost — the rebalance resumes it when it finishes.
-            if (this.deferForRebalance())
+            if (this.deferForRebalance(requestedFilter, requestedMode))
                 return { startedAt, accepted: true, deferred: true };
             this.launch(startedAt, false, requestedFilter, 0, null, requestedMode);
             return { startedAt, accepted: true };
@@ -248,12 +256,12 @@ export class VerifyVolumesJob {
             const existing = await this.deps.runtimeConfig.get('verifyStartedAt');
             if (typeof existing !== 'string' || !existing.length)
                 return;
-            if (this.deferForRebalance())
-                return; // state stays persisted; the rebalance calls back here when it finishes
-            this.log('resuming verify job started at %s', existing);
             const persistedFilter = await this.loadPersistedVolumeFilter();
             const persistedCursorId = await this.loadPersistedCursorId();
             const persistedMode = await this.loadPersistedMode();
+            if (this.deferForRebalance(persistedFilter, persistedMode))
+                return; // state stays persisted; the rebalance calls back here when it finishes
+            this.log('resuming verify job started at %s', existing);
             const restoredCount = await this.getResumedObjectsVerified(existing, persistedFilter);
             this.launch(existing, true, persistedFilter, restoredCount, persistedCursorId, persistedMode);
         }
@@ -270,6 +278,11 @@ export class VerifyVolumesJob {
         this.blockedByRebalance = true;
         if (this.isRunning()) {
             this.log('rebalance starting: pausing verify (its cursor is preserved)');
+            this.queuedRun = {
+                volumeIds: this.volumeFilter ? Array.from(this.volumeFilter) : null,
+                mode: this.currentMode,
+                totalErrors: this.progress.errors.total
+            };
             await this.stop({ preserveState: true });
             this.waitingForRebalance = true; // paused mid-run -> it is queued, not finished
         }
@@ -283,9 +296,10 @@ export class VerifyVolumesJob {
 
     // Hold the run back while a rebalance is in flight. The caller has already persisted the request,
     // so this only decides whether to launch NOW. Returns true when the run was deferred.
-    private deferForRebalance(): boolean {
+    private deferForRebalance(volumeIds: number[] | null, mode: VerifyMode): boolean {
         if (!this.blockedByRebalance)
             return false;
+        this.queuedRun = { volumeIds, mode, totalErrors: 0 };
         this.waitingForRebalance = true;
         this.log('rebalance in progress: verify queued, will start when the rebalance finishes');
         return true;
@@ -300,6 +314,17 @@ export class VerifyVolumesJob {
             if (this.waitingForRebalance && !options?.preserveState) {
                 this.log('stop requested: discarding the verify queued behind the rebalance');
                 this.waitingForRebalance = false;
+                const queuedStartedAt = await this.deps.runtimeConfig.get('verifyStartedAt');
+                if (typeof queuedStartedAt === 'string' && queuedStartedAt.length) {
+                    // It was recorded as running when it was requested. Close that record, or it says so forever.
+                    const objectsVerified = await this.getResumedObjectsVerified(queuedStartedAt, this.queuedRun.volumeIds);
+                    await this.deps.database.recordVerifyRunFinish(queuedStartedAt, {
+                        finishedAt: new Date().toISOString(),
+                        status: 'stopped',
+                        objectsVerified,
+                        totalErrors: this.queuedRun.totalErrors
+                    }).catch(err => this.log.error('failed to record verify run stop for %s: %s', queuedStartedAt, err instanceof Error ? err.message : String(err)));
+                }
                 await this.clearPersistedRun();
             }
             return;
@@ -375,15 +400,38 @@ export class VerifyVolumesJob {
         });
     }
 
+    // The requested volumes (or, with no filter, the fleet's) that a verify would pass over. A targeted run on
+    // only these finds nothing to read and "completes" with zero errors, which reads as a clean bill of health.
+    getSkippedVolumes(volumeIds: number[] | null): VerifySkippedVolume[] {
+        const skipped: VerifySkippedVolume[] = [];
+        for (const volumeId of volumeIds ?? this.deps.ioManager.getVolumeEntries().map(([id]) => id)) {
+            const reason = this.skipReason(this.deps.ioManager.getVolume(volumeId) as Volume | undefined);
+            // Deleted and disabled volumes are only news to someone who asked for them by id.
+            if (reason === null || (volumeIds === null && (reason === 'deleted' || reason === 'disabled')))
+                continue;
+            skipped.push({ volumeId, reason });
+        }
+        return skipped;
+    }
+
+    private skipReason(volume: Volume | undefined): VerifySkippedVolume['reason'] | null {
+        if (!volume)
+            return 'unknown';
+        if (volume.isReadable === false) {
+            if (volume.isDeleted)
+                return 'deleted';
+            return volume.isEnabled ? 'offline' : 'disabled';
+        }
+        return volume.isHealthy === false ? 'unhealthy' : null;
+    }
+
     isRunning(): boolean {
         return Boolean(this.running);
     }
 
     getStatus(): VerifyVolumesStatus {
-        const volumeIds = this.volumeFilter
-            ? Array.from(this.volumeFilter).sort((a, b) => a - b)
-            : [];
         const waiting = !this.isRunning() && this.waitingForRebalance;
+        const volumeIds = Array.from((waiting ? this.queuedRun.volumeIds : this.volumeFilter) ?? []).sort((a, b) => a - b);
         return {
             running: this.isRunning(),
             startedAt: this.startedAt,
@@ -391,7 +439,7 @@ export class VerifyVolumesJob {
             errors: this.progress.errors,
             concurrency: this.currentConcurrency,
             scope: volumeIds.length ? 'targeted' : 'full',
-            mode: this.currentMode,
+            mode: waiting ? this.queuedRun.mode : this.currentMode,
             volumeIds,
             waiting,
             waitingFor: waiting ? 'rebalance' : null
@@ -539,9 +587,15 @@ export class VerifyVolumesJob {
             }
             if (shouldFinalize) {
                 const finishedAt = new Date().toISOString();
+                // Every target became unreadable or unhealthy while the run was queued or underway. It ran out of
+                // work, but it did not check those drives, so it must not go on record as completed.
+                const targets = this.volumeFilter ? Array.from(this.volumeFilter) : [];
+                const targetsLost = targets.length > 0 && this.getSkippedVolumes(targets).length === targets.length;
+                if (targetsLost)
+                    this.log.error('verify run %s ended early: none of its volumes can be verified any more', startedAt);
                 await this.deps.database.recordVerifyRunFinish(startedAt, {
                     finishedAt,
-                    status: 'completed',
+                    status: targetsLost ? 'stopped' : 'completed',
                     objectsVerified: this.progress.objectsVerified,
                     checksumErrors,
                     totalErrors
@@ -621,6 +675,7 @@ export class VerifyVolumesJob {
             let totalErrors = 0;
             let processedSlices = 0;
             const processedSliceKeys = new Set<string>();
+            const cleanSlices: Array<{ sliceIndex: number; volumeId: number | null; readStartedAt: number }> = [];
 
             for (let sliceIndex = 0; sliceIndex < totalSlices; sliceIndex++) {
                 if (run.cancelled)
@@ -636,7 +691,9 @@ export class VerifyVolumesJob {
                 try {
                     processedSlices++;
                     processedSliceKeys.add(descriptor.key);
+                    const readStartedAt = Date.now();
                     await verifier.verifySlice(sliceIndex);
+                    cleanSlices.push({ sliceIndex, volumeId: descriptor.volumeId, readStartedAt });
                 }
                 catch (err) {
                     if (isIOAbort(err)) {
@@ -691,6 +748,12 @@ export class VerifyVolumesJob {
                 record.id,
                 this.buildVerificationUpdate(record, startedAt, sliceErrors, processedSliceKeys)
             );
+
+            // A light verify only opened the slice, which proves nothing about its contents.
+            if (run.mode === 'full') {
+                for (const { sliceIndex, volumeId, readStartedAt } of cleanSlices)
+                    await this.deps.remediationService.clearVerifiedFault({ objectId: record.id, sliceIndex, volumeId }, readStartedAt);
+            }
 
             return {
                 checksumErrors,
@@ -829,7 +892,7 @@ export class VerifyVolumesJob {
         // isHealthy=false (and read-only); skip those here.
         if (typeof volumeId === 'number') {
             const volume = this.deps.ioManager.getVolume(volumeId) as Volume | undefined;
-            if (volume && (volume.isReadable === false || volume.isHealthy === false))
+            if (volume && this.skipReason(volume) !== null)
                 return false;
         }
         if (!this.volumeFilter)
@@ -846,9 +909,7 @@ export class VerifyVolumesJob {
         const verifiable = new Set<number>();
         for (const id of sourceIds) {
             const volume = this.deps.ioManager.getVolume(id) as Volume | undefined;
-            if (!volume)
-                continue;
-            if (volume.isReadable === false || volume.isHealthy === false)
+            if (this.skipReason(volume) !== null)
                 continue;
             verifiable.add(id);
         }

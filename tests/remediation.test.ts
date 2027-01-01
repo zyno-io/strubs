@@ -41,6 +41,31 @@ describe('RemediationService', () => {
         expect(msg.context).toMatchObject({ volumeId: 7, objectId: 'obj1', sliceIndex: 0, source: 'verify', occurrences: 1 });
     });
 
+    it('clears a stale fault once the slice verifies clean, but not one a slice read cannot judge', async () => {
+        const { service, faultStore } = makeService();   // faults are last seen at 1000
+        const slice = (objectId: string) => ({ objectId, sliceIndex: 0, volumeId: 7 });
+        for (const objectId of ['stale', 'recent', 'mismatch'])
+            service.reportSliceFault({ ...slice(objectId), source: 'verify', code: 'EIO' });
+        service.reportSliceFault({ ...slice('parity'), source: 'verify', code: 'EPARITY' });
+        // A later read error on the same slice does not hide that its parity is wrong.
+        service.reportSliceFault({ ...slice('parity'), source: 'read', code: 'ETIMEOUT' });
+        service.reportSliceFault({ ...slice('repairing'), source: 'read', code: 'EIO' });
+        await service.markRepairAttempted('7:repairing:0');
+        await service.markRepairBlocked('7:stale:0', 'target-unwritable');
+        await service.markRepairBlocked('7:mismatch:0', 'reconstruction-mismatch');
+
+        await expect(service.clearVerifiedFault(slice('recent'), 1000)).resolves.toBe(false);
+        await expect(service.clearVerifiedFault(slice('parity'), 2000)).resolves.toBe(false);
+        await expect(service.clearVerifiedFault(slice('mismatch'), 2000)).resolves.toBe(false);
+        await expect(service.clearVerifiedFault(slice('repairing'), 2000)).resolves.toBe(false);
+        await expect(service.clearVerifiedFault(slice('none'), 2000)).resolves.toBe(false);
+        expect(faultStore.deleteFault).not.toHaveBeenCalled();
+
+        await expect(service.clearVerifiedFault(slice('stale'), 2000)).resolves.toBe(true);
+        expect(faultStore.deleteFault).toHaveBeenCalledWith('7:stale:0');
+        expect(service.listFaults().map(fault => fault.objectId)).toEqual(['recent', 'mismatch', 'parity', 'repairing']);
+    });
+
     it('coalesces repeats of the same slice into one rising-count fault', async () => {
         const { service } = makeService();
         service.reportSliceFault({ objectId: 'obj1', sliceIndex: 2, volumeId: 3, source: 'verify' });

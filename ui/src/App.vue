@@ -427,15 +427,15 @@ async function fetchVerifyStatus(): Promise<void> {
   }
 }
 
-// Start a full verify run
-async function startVerify(): Promise<void> {
+// Start a verify run: of one drive, or of everything.
+async function startVerify(volumeId?: number): Promise<void> {
   if (verifyActionPending.value) return;
   verifyActionPending.value = true;
   try {
     const res = await apiFetch(`${apiBaseUrl}/$/verify-volumes`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({})
+      body: JSON.stringify(volumeId === undefined ? {} : { volumeIds: [volumeId] })
     });
     if (!res.ok) {
       let msg = `Failed to start verify (HTTP ${res.status})`;
@@ -445,10 +445,20 @@ async function startVerify(): Promise<void> {
       } catch {
         // Ignore error reading response body
       }
+      // The refusal is usually about a drive's state, so show that state too.
+      await refreshVolumes();
       throw new Error(msg);
+    }
+    // A 200 can still mean "no": frozen, or busy with a run that doesn't cover this request.
+    const result = await res.json() as { accepted?: boolean };
+    if (result.accepted === false) {
+      throw new Error(maintenanceFrozen.value
+        ? 'Verify not started: maintenance is frozen.'
+        : 'Verify not started: another verify is already running or queued. Let it finish first, or stop it on the Maintenance tab, which loses its progress.');
     }
     await fetchVerifyStatus();
     await fetchVerifyRuns();
+    if (volumeId !== undefined) selectTab('maintenance');
   } catch (err) {
     error.value = err instanceof Error ? err.message : 'Failed to start verify';
   } finally {
@@ -461,7 +471,7 @@ async function startVerify(): Promise<void> {
 // reflects the real running state. Button stays in "Stopping..." meanwhile.
 async function stopVerify(): Promise<void> {
   if (stopRequested.value) return;
-  if (!confirm('Stop the running verify job?')) return;
+  if (!confirm('Stop the verify job? Its progress is lost: the next one starts from the beginning.')) return;
   stopRequested.value = true;
   apiFetch(`${apiBaseUrl}/$/verify-volumes`, { method: 'DELETE' }).catch(() => {});
 }
@@ -526,6 +536,20 @@ const verifyScopeLabel = computed<string>(() => {
   if (verifyStatus.value?.scope === 'targeted' && (verifyStatus.value.volumeIds?.length ?? 0) > 0)
     return 'Targeted';
   return 'Full scrub';
+});
+
+// Verify does not read these drives, as things stand now. Say so, or a run that skipped one looks like a pass.
+// During a targeted run only its own targets matter.
+const verifySkippedVolumes = computed<Array<{ id: number; label: string }>>(() => {
+  const status = verifyStatus.value;
+  const targets = status?.running || status?.waiting ? status.volumeIds ?? [] : [];
+  return volumes.value
+    .filter(volume => volume.isEnabled && (!volume.isStarted || volume.isHealthy === false))
+    .filter(volume => targets.length === 0 || targets.includes(volume.id))
+    .map(volume => ({
+      id: volume.id,
+      label: `vol ${volume.id}${volume.label ? ` (${volume.label})` : ''}: ${volume.isStarted ? 'unhealthy' : 'offline'}`
+    }));
 });
 
 const verifyTargetVolumes = computed<Array<{ id: number; label: string }>>(() => {
@@ -826,6 +850,18 @@ async function fetchData(): Promise<void> {
   void fetchEncryptionStatus();
 }
 
+// Quietly re-read the volumes. The server changes them on its own (the health monitor can mark a drive
+// unhealthy at any time), and the drive menu is only right if this is current.
+async function refreshVolumes(): Promise<void> {
+  try {
+    const res = await apiFetch(`${apiBaseUrl}/$/volumes`);
+    if (!res.ok) return;
+    volumes.value = (await res.json() as VolumeStatus[]).filter(v => !v.isDeleted);
+  } catch {
+    // Ignore transient polling errors
+  }
+}
+
 // Refresh block devices by calling the reload endpoint
 async function refreshDevices(): Promise<void> {
   try {
@@ -890,6 +926,7 @@ const canCreateVolumes = computed<boolean>(() => {
 function getVolumeTone(volume: VolumeStatus | null): Tone {
   if (!volume) return 'neutral'; // unassigned drive
   if (!volume.isEnabled) return 'neutral'; // disabled
+  if (volume.isHealthy === false) return 'danger'; // takes no writes, whatever the read-only flag says
   if (volume.isReadOnly) return 'info'; // read-only
   if (volume.isEnabled && !volume.isStarted) return 'danger'; // enabled but not started
 
@@ -1219,6 +1256,53 @@ async function toggleVolumeReadOnly(): Promise<void> {
 
     if (!response.ok) {
       let errorMessage = `Failed to ${nextReadOnly ? 'set' : 'clear'} read-only (HTTP ${response.status})`;
+      try {
+        const text = await response.text();
+        if (text) errorMessage += `: ${text}`;
+      } catch {
+        // Ignore error reading response body
+      }
+      throw new Error(errorMessage);
+    }
+
+    await fetchData();
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : 'Failed to update volume';
+  }
+}
+
+// Verify just the volume targeted by the context menu
+async function verifyContextMenuVolume(): Promise<void> {
+  const volume = contextMenuVolume.value;
+  if (volume === null) return;
+  hideContextMenu();
+  await startVerify(volume.id);
+}
+
+// Clear the unhealthy mark so the drive can be verified. It goes read-only in the same request: otherwise it
+// would start taking new data before anyone has checked that it can hold it.
+async function markVolumeHealthy(): Promise<void> {
+  const volume = contextMenuVolume.value;
+  if (volume === null) return;
+
+  const volumeId = volume.id;
+  hideContextMenu();
+
+  if (!confirm(
+    `Mark volume ${volumeId} healthy?\n\n`
+    + 'It will be set read-only, so it takes no new data yet. Verify it, then use Clear Read-Only to put it back in use.'
+    + (volume.isSmartHealthy === false ? '\n\nSMART still reports this drive as failing, so it will be marked unhealthy again once read-only is cleared.' : '')
+  )) return;
+
+  try {
+    const response = await apiFetch(`${apiBaseUrl}/$/volumes/${volumeId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isHealthy: true, isReadOnly: true })
+    });
+
+    if (!response.ok) {
+      let errorMessage = `Failed to mark volume healthy (HTTP ${response.status})`;
       try {
         const text = await response.text();
         if (text) errorMessage += `: ${text}`;
@@ -2080,7 +2164,7 @@ function startApp(): void {
   if (verifyPollTimer === null)
     verifyPollTimer = setInterval(() => { fetchVerifyStatus(); fetchFreezeStatus(); fetchRebalanceStatus(); }, 3000);
   if (storageStatsPollTimer === null)
-    storageStatsPollTimer = setInterval(fetchStorageStats, 10000);
+    storageStatsPollTimer = setInterval(() => { fetchStorageStats(); refreshVolumes(); }, 10000);
   // Slower poll: bucket activity counters and credential last-used don't need a 3s cadence, and the
   // counts are served from a server-side cache so this is cheap.
   if (accessPollTimer === null) {
@@ -2554,7 +2638,7 @@ onUnmounted(() => {
                   type="button"
                   class="btn"
                   :disabled="verifyStatus?.running || verifyActionPending"
-                  @click="startVerify"
+                  @click="startVerify()"
                 >
                   <i class="fa-solid fa-play" aria-hidden="true"></i>
                   {{ verifyActionPending ? 'Starting...' : 'Start Verify' }}
@@ -2562,7 +2646,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="btn danger"
-                  :disabled="!verifyStatus?.running || stopRequested"
+                  :disabled="!(verifyStatus?.running || verifyStatus?.waiting) || stopRequested"
                   @click="stopVerify"
                 >
                   <i class="fa-solid fa-stop" aria-hidden="true"></i>
@@ -2599,6 +2683,12 @@ onUnmounted(() => {
             <div v-if="verifyTargetVolumes.length > 0" class="card-section tag-line">
               <span class="tag-line-label">Target volumes:</span>
               <span v-for="entry in verifyTargetVolumes" :key="entry.id" class="tag">
+                {{ entry.label }}
+              </span>
+            </div>
+            <div v-if="verifySkippedVolumes.length > 0" class="card-section tag-line">
+              <span class="tag-line-label">Verify will skip:</span>
+              <span v-for="entry in verifySkippedVolumes" :key="entry.id" class="tag danger">
                 {{ entry.label }}
               </span>
             </div>
@@ -2814,6 +2904,7 @@ onUnmounted(() => {
                   </td>
                   <td>
                     <div class="status-cell">
+                      <span v-if="entry.volume?.isHealthy === false" class="tag danger" title="Marked unhealthy: takes no new data, and verify skips it">Unhealthy</span>
                       <span v-if="entry.volume?.isReadOnly" class="tag info" title="Read-only">RO</span>
                       <span v-if="entry.volume?.isEncrypted" class="tag" title="LUKS encrypted">
                         <i class="fa-solid fa-lock" aria-hidden="true"></i><span class="sr-only">Encrypted</span>
@@ -2886,6 +2977,7 @@ onUnmounted(() => {
                   <div class="tile-tags">
                     <span v-if="entry.busGroup !== null" class="tag">Bus {{ entry.busGroup }}</span>
                     <span class="tag">{{ formatBytes(entry.bytesTotal) }}</span>
+                    <span v-if="entry.volume?.isHealthy === false" class="tag danger" title="Marked unhealthy: takes no new data, and verify skips it">Unhealthy</span>
                     <span v-if="entry.volume?.isReadOnly" class="tag info">Read-only</span>
                     <span v-if="entry.volume?.isEncrypted" class="tag" title="LUKS encrypted">
                       <i class="fa-solid fa-lock" aria-hidden="true"></i> Encrypted
@@ -3552,6 +3644,18 @@ onUnmounted(() => {
       </button>
       <template v-if="contextMenuVolume">
         <div class="menu-separator" role="separator"></div>
+        <button type="button" class="menu-item" role="menuitem" @click="verifyContextMenuVolume">
+          <i class="fa-solid fa-list-check" aria-hidden="true"></i> Verify This Drive
+        </button>
+        <button
+          v-if="contextMenuVolume.isHealthy === false"
+          type="button"
+          class="menu-item"
+          role="menuitem"
+          @click="markVolumeHealthy"
+        >
+          <i class="fa-solid fa-circle-check" aria-hidden="true"></i> Mark Healthy (stays read-only)
+        </button>
         <button type="button" class="menu-item" role="menuitem" @click="toggleVolumeReadOnly">
           <i class="fa-solid fa-eye" aria-hidden="true"></i>
           {{ contextMenuVolume.isReadOnly ? 'Clear Read-Only' : 'Set Read-Only' }}

@@ -270,7 +270,22 @@ curl -X DELETE --unix-socket /run/strubs/admin.sock localhost/\$/verify-volumes
 curl -s --unix-socket /run/strubs/admin.sock localhost/\$/verify-runs | jq
 ```
 
-A scrub runs automatically every 90 days by default. **Use `full`.** A light verify will happily tell you every slice is present and correctly labelled while your parity is worthless — only a full pass recomputes parity and compares it. See [Data integrity](data-integrity.md).
+A scrub runs automatically every 90 days by default. **Use `full`.** A light verify will happily tell you every slice is present and correctly labelled while its contents are corrupt — a full pass reads and checksums every slice. Neither recomputes parity: only the per-object verify (`verify-file`) does. See [Data integrity](data-integrity.md).
+
+In the UI, right-click a drive (or use its ⋮ button) and choose **Verify This Drive**.
+
+**A volume verify never reads a drive that is marked unhealthy.** To check one and put it back in use:
+
+1. **Mark Healthy** in the same menu. This also sets it read-only, so it takes no new data yet.
+2. **Verify This Drive**, and wait for a clean result. Old faults are cleared as their slices read back clean.
+3. **Clear Read-Only**. Repairs that were waiting for the drive start right away. If it still has too many faults at the next health check (every 5 minutes), or SMART reports it failing, it is degraded again.
+
+From the command line, step 1 is:
+
+```bash
+curl -X PUT --unix-socket /run/strubs/admin.sock localhost/\$/volumes/13 -H 'Content-Type: application/json' \
+     -d '{"isHealthy":true,"isReadOnly":true}'
+```
 
 If a rebalance is running, a verify request is **queued**, not rejected: the response carries `deferred: true` and it starts when the rebalance finishes. The UI shows it as *Waiting for rebalance*.
 
@@ -325,7 +340,7 @@ Blocked reasons, and what they mean:
 | `target-unwritable` | Nowhere healthy to put the rebuilt slice. Add capacity or clear a volume's flags. |
 | `reconstruction-mismatch` | **Serious.** The rebuild didn't reproduce the object's MD5, so it was refused rather than committed. The surviving slices are foreign or corrupt. Nothing was overwritten — this is the safety gate doing exactly its job. Investigate before touching it. |
 
-If a fault looks stale — the object is fine and the slices are all present — re-verify that single object (`POST /$/verify-file/{id}`). A clean result clears it.
+If a fault looks stale — the object is fine and the slices are all present — run a full verify of its volume, which clears faults on slices that read back clean. (`POST /$/verify-file/{id}` checks one object, but leaves the fault for the repair worker to clear.)
 
 ### A drive vanished
 

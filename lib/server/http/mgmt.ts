@@ -43,7 +43,7 @@ import {
 } from '../../io/luks-recovery-key';
 import { listRawBlockDevices, type CachedDevice } from '../../io/device-discovery';
 import { smartInfoService } from '../../io/smart-info';
-import { verifyVolumesJob } from '../../jobs/verify-volumes-job';
+import { verifyVolumesJob, type VerifySkippedVolume } from '../../jobs/verify-volumes-job';
 import type { VerifyVolumesStatus } from '../../jobs/verify-volumes-job';
 import { drainVolumeJob } from '../../jobs/drain-volume-job';
 import { driveIdentifier } from '../../io/drive-identifier';
@@ -832,11 +832,23 @@ export class HttpMgmt {
         return fallback;
     }
 
-    private static async handleVerifyVolumesJobStartRequest(req: HttpRequest): Promise<{ startedAt: string }> {
+    private static describeSkippedVolume({ volumeId, reason }: VerifySkippedVolume): string {
+        switch (reason) {
+            case 'unknown': return `volume ${volumeId} does not exist`;
+            case 'unhealthy': return `volume ${volumeId} is marked unhealthy (mark it healthy first)`;
+            default: return `volume ${volumeId} is ${reason}`;
+        }
+    }
+
+    private static async handleVerifyVolumesJobStartRequest(req: HttpRequest): Promise<{ startedAt: string; skipped?: VerifySkippedVolume[] }> {
         const payload = await this.parseJsonBody<{ volumeIds?: unknown; mode?: unknown }>(req);
         const volumeIds = this.normalizeVolumeIdFilter(payload.volumeIds);
         const mode = this.normalizeVerifyMode(payload.mode);
-        return verifyVolumesJob.start({ volumeIds: volumeIds ?? undefined, mode, trigger: { source: 'manual' } });
+        const skipped = verifyVolumesJob.getSkippedVolumes(volumeIds);
+        if (volumeIds && skipped.length === volumeIds.length)
+            throw new HttpBadRequestError(`nothing to verify: ${skipped.map(entry => this.describeSkippedVolume(entry)).join('; ')}`);
+        const result = await verifyVolumesJob.start({ volumeIds: volumeIds ?? undefined, mode, trigger: { source: 'manual' } });
+        return skipped.length ? { ...result, skipped } : result;
     }
 
     private static async handleVerifyRunsRequest(): Promise<{ runs: VerifyRunDocument[] }> {
