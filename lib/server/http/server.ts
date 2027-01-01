@@ -1,6 +1,7 @@
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
+import type { Socket } from 'net';
 import querystring from 'querystring';
 
 import { createLogger } from '../../log';
@@ -20,6 +21,9 @@ import { adminAuth, parseCookies, sessionSetCookie, SESSION_COOKIE } from './adm
 import { config } from '../../config';
 
 const log = createLogger('http-server');
+
+// How long stop() lets clients finish before it closes their connections.
+const STOP_GRACE_MS = 5000;
 
 type HttpRequest = http.IncomingMessage & {
     url: string;
@@ -77,6 +81,15 @@ export class HttpServer {
     private readonly _routes: Record<string, RouteHandler>;
     private readonly _managementRoute: RouteHandler;
     private readonly deps: HttpServerDependencies;
+    private _stopping = false;
+    // Connections that can carry requests, and the number of unfinished responses on each busy one.
+    private readonly _clients = new Set<Socket>();
+    private readonly _openResponses = new Map<Socket, number>();
+    // TLS only: the TCP connections underneath, which include any that never complete a handshake.
+    private readonly _tcpSockets = new Set<Socket>();
+    // A handler can outlive its connection: an upload can still be committing after the client has gone.
+    private _activeHandlers = 0;
+    private _onHandlersDone: (() => void) | null = null;
 
     constructor(port: number | string = 80, server?: http.Server, deps?: Partial<HttpServerDependencies>, options?: HttpServerOptions) {
         this.port = port;
@@ -89,7 +102,13 @@ export class HttpServer {
             : http.createServer());
         this._server.on('listening', this._handleHttpListening.bind(this));
         this._server.on('close', this._handleHttpClose.bind(this));
-        this._server.on('request', this._handleHttpRequest.bind(this));
+        this._server.on('request', this._trackHttpRequest.bind(this));
+        if (this._server instanceof https.Server) {
+            this._server.on('secureConnection', socket => this._trackSocket(this._clients, socket));
+            this._server.on('connection', socket => this._trackSocket(this._tcpSockets, socket));
+        }
+        else
+            this._server.on('connection', socket => this._trackSocket(this._clients, socket));
 
         this._routes = {
             GET: this._handleHttpGetRequest.bind(this),
@@ -102,6 +121,7 @@ export class HttpServer {
     }
 
     start(): void {
+        this._stopping = false;
         if (typeof this.port === 'string') {
             // Unix socket: remove a stale socket file from an unclean shutdown, then bind and lock it
             // down to root-only. This socket serves the admin API with NO credential, so if we cannot
@@ -124,13 +144,68 @@ export class HttpServer {
         this._server.listen(this.port);
     }
 
-    stop(): Promise<void> {
-        return new Promise((resolve, reject) => {
-            this._server.close(err => {
-                if (err) return reject(err);
-                resolve();
-            });
+    // Resolves once nothing is listening, no connection is open and no handler is running: the caller then
+    // dismantles the journal and the volumes that handlers use.
+    //
+    // server.close() is not enough. It stops new connections, but waits for open ones, and a browser keeps its
+    // connections alive. An open admin page polls every few seconds, so its connection was never idle for long
+    // and shutdown hung until systemd killed the process.
+    async stop(graceMs = STOP_GRACE_MS): Promise<void> {
+        this._stopping = true;
+        const closed = new Promise<void>((resolve, reject) => {
+            this._server.close(err => err ? reject(err) : resolve());
         });
+        for (const socket of this._clients) {
+            if (!this._openResponses.has(socket))
+                socket.destroy();
+        }
+
+        const graceTimer = setTimeout(() => {
+            log('closing %d connection(s) still open %dms after stop', Math.max(this._clients.size, this._tcpSockets.size), graceMs);
+            for (const socket of [...this._clients, ...this._tcpSockets])
+                socket.destroy();
+        }, graceMs);
+        try {
+            await closed;
+        }
+        finally {
+            clearTimeout(graceTimer);
+        }
+
+        if (this._activeHandlers) {
+            log('waiting for %d request(s) still being processed', this._activeHandlers);
+            await new Promise<void>(resolve => { this._onHandlersDone = resolve; });
+        }
+    }
+
+    private _trackSocket(sockets: Set<Socket>, socket: Socket): void {
+        sockets.add(socket);
+        socket.once('close', () => sockets.delete(socket));
+    }
+
+    private async _trackHttpRequest(req: http.IncomingMessage, res: HttpResponse): Promise<void> {
+        const { socket } = req;
+        this._openResponses.set(socket, (this._openResponses.get(socket) ?? 0) + 1);
+        res.once('close', () => {
+            const remaining = (this._openResponses.get(socket) ?? 1) - 1;
+            if (remaining) {
+                this._openResponses.set(socket, remaining);
+                return;
+            }
+            this._openResponses.delete(socket);
+            // Do not wait for the client to hang up, or to send another request.
+            if (this._stopping)
+                socket.end(() => socket.destroy());
+        });
+
+        this._activeHandlers++;
+        try {
+            await this._handleHttpRequest(req, res);
+        }
+        finally {
+            if (!--this._activeHandlers)
+                this._onHandlersDone?.();
+        }
     }
 
     private _handleHttpListening(): void {
