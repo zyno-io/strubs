@@ -22,6 +22,7 @@ const createDeps = () => {
         updateObjectVerificationState: vi.fn().mockResolvedValue(undefined),
         setVolumeVerifyErrors: vi.fn().mockResolvedValue(undefined),
         countObjectsVerifiedSince: vi.fn().mockResolvedValue(0),
+        countObjectsToVerify: vi.fn().mockResolvedValue(0),
         recordVerifyRunStart: vi.fn().mockResolvedValue(undefined),
         recordVerifyRunFinish: vi.fn().mockResolvedValue(undefined)
     };
@@ -692,6 +693,81 @@ describe('VerifyVolumesJob', () => {
 
         expect(deps.database.countObjectsVerifiedSince).toHaveBeenCalledWith(new Date(startedAt), [2]);
         expect(job.getStatus().objectsVerified).toBe(42);
+    });
+
+    describe('the number of objects to verify', () => {
+        const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+        const setUp = () => {
+            const deps = createDeps();
+            deps.runtimeConfig.get.mockResolvedValue(null);
+            let finish!: (batch: unknown[]) => void;
+            const batch = new Promise<unknown[]>(resolve => { finish = resolve; });
+            deps.database.findObjectsNeedingVerification.mockReturnValue(batch);
+            deps.database.findObjectsOnVolumesNeedingVerification.mockReturnValue(batch);
+            const job = new VerifyVolumesJob(deps);
+            const end = async () => {
+                const running = (job as unknown as { running: Promise<void> | null }).running;
+                finish([]);
+                await running;
+            };
+            return { deps, job, end };
+        };
+
+        it('counts the whole fleet for a full run, without holding it up', async () => {
+            const { deps, job, end } = setUp();
+            let counted!: (total: number) => void;
+            deps.database.countObjectsToVerify.mockReturnValueOnce(new Promise<number>(resolve => { counted = resolve; }));
+            await job.start();
+            await settle();
+            expect(deps.database.findObjectsNeedingVerification).toHaveBeenCalled();
+            expect(job.getStatus()).toMatchObject({ running: true, objectsTotal: null });
+
+            counted(500);
+            await settle();
+            expect(deps.database.countObjectsToVerify).toHaveBeenCalledWith(undefined);
+            expect(job.getStatus().objectsTotal).toBe(500);
+            await end();
+        });
+
+        it('leaves out volumes a targeted run will skip', async () => {
+            const { deps, job, end } = setUp();
+            Object.assign(deps.ioManager.getVolume(1), { isHealthy: false });
+            await job.start({ volumeIds: [1, 2] });
+            expect(deps.database.countObjectsToVerify).toHaveBeenCalledWith([2]);
+            await end();
+        });
+
+        it('is never less than the number already verified', async () => {
+            const { deps, job, end } = setUp();
+            deps.runtimeConfig.get.mockImplementation(async (key: string) => key === 'verifyStartedAt' ? '2024-02-01T00:00:00.000Z' : null);
+            deps.database.countObjectsVerifiedSince.mockResolvedValueOnce(12);
+            deps.database.countObjectsToVerify.mockResolvedValueOnce(10);
+            await job.resumePendingJob();
+            await settle();
+            expect(job.getStatus()).toMatchObject({ objectsVerified: 12, objectsTotal: 12 });
+            await end();
+        });
+
+        it('stays unknown, and the run goes on, when counting fails', async () => {
+            const { deps, job, end } = setUp();
+            deps.database.countObjectsToVerify.mockRejectedValueOnce(new Error('mongo down'));
+            await job.start();
+            await settle();
+            expect(job.getStatus()).toMatchObject({ running: true, objectsTotal: null });
+            await end();
+            expect(deps.database.recordVerifyRunFinish).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ status: 'completed' }));
+        });
+
+        it('does not show the previous run\'s progress for a queued one', async () => {
+            const { deps, job, end } = setUp();
+            deps.database.countObjectsToVerify.mockResolvedValueOnce(500);
+            await job.start();
+            await settle();
+            await end();
+            await job.pauseForRebalance();
+            await job.start({ volumeIds: [2] });
+            expect(job.getStatus()).toMatchObject({ waiting: true, objectsVerified: 0, objectsTotal: null });
+        });
     });
 
     it('limits verification to the specified volume ids', async () => {

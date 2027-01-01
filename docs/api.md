@@ -212,7 +212,7 @@ volume 13 still holds 41027 live object slice(s); drain it first: POST /$/volume
 | | |
 |---|---|
 | `POST /$/verify-volumes` | Start a scrub. Body: `volumeIds` (array, optional — omit for the whole fleet), `mode` (`light` or `full`, default `full`). |
-| `GET /$/verify-volumes` | Progress, error counts, scope, and whether it's `waiting` on a rebalance. |
+| `GET /$/verify-volumes` | Progress (`objectsVerified` of `objectsTotal`, which is `null` until counted), error counts, scope, and whether it's `waiting` on a rebalance. |
 | `DELETE /$/verify-volumes` | Stop. |
 | `POST /$/verify-file/{objectId}` | Verify one object. Body: `mode`. Returns a per-slice result map. |
 | `GET /$/verify-runs` | The **50 most recent** verify runs, newest first: `scope`, `mode`, `volumeIds`, `status` (`running`/`completed`/`stopped`), error counts, and the `trigger` that started each one (`manual`, `scheduled`, or `syslog-watcher` with the device and kernel detail). |

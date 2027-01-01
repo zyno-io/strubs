@@ -166,6 +166,7 @@ interface VerifyStatus extends VerifyStatusWaiting {
   running: boolean;
   startedAt: string | null;
   objectsVerified: number;
+  objectsTotal?: number | null;
   errors: { total: number; volumes: Record<string, number> };
   concurrency: number;
   scope?: 'full' | 'targeted';
@@ -222,6 +223,14 @@ const maintenanceActivity = computed<string[]>(() => {
   return what;
 });
 const maintenanceActive = computed(() => maintenanceActivity.value.length > 0);
+
+const verifyProgressLabel = computed<string>(() => {
+  const verified = verifyStatus.value?.objectsVerified ?? 0;
+  const total = verifyStatus.value?.objectsTotal;
+  if (!total) return verified.toLocaleString();
+  // Rounded down, so it does not say 100% before the last one is done.
+  return `${verified.toLocaleString()} of ${total.toLocaleString()} (${Math.floor((verified / total) * 100)}%)`;
+});
 
 // Fraction of this run's work already done. bytesToMove shrinks as the job works, so moved/(moved+left)
 // is a true progress figure — and it stays honest across a restart, since bytesToMove is recomputed
@@ -2662,7 +2671,7 @@ onUnmounted(() => {
                 </div>
                 <div class="stat">
                   <span class="stat-label">Objects verified</span>
-                  <span class="stat-value">{{ (verifyStatus?.objectsVerified ?? 0).toLocaleString() }}</span>
+                  <span class="stat-value">{{ verifyProgressLabel }}</span>
                 </div>
                 <div class="stat">
                   <span class="stat-label">Total errors</span>

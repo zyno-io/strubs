@@ -33,6 +33,7 @@ const createVerifyDeps = () => {
         updateObjectVerificationState: vi.fn().mockResolvedValue(undefined),
         setVolumeVerifyErrors: vi.fn().mockResolvedValue(undefined),
         countObjectsVerifiedSince: vi.fn().mockResolvedValue(0),
+        countObjectsToVerify: vi.fn().mockResolvedValue(0),
         recordVerifyRunStart: vi.fn().mockResolvedValue(undefined),
         recordVerifyRunFinish: vi.fn().mockResolvedValue(undefined)
     };

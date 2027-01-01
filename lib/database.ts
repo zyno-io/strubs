@@ -482,6 +482,10 @@ export class Database {
         return this.contentRepository.findObjectsOnVolumesNeedingVerification(startedAt, limit, volumeIds, afterId);
     }
 
+    async countObjectsToVerify(volumeIds?: number[]): Promise<number> {
+        return this.contentRepository.countObjectsToVerify(volumeIds);
+    }
+
     async countObjectsVerifiedSince(startedAt: Date, volumeIds?: number[]): Promise<number> {
         return this.contentRepository.countObjectsVerifiedSince(startedAt, volumeIds);
     }

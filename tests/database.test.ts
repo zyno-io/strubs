@@ -429,6 +429,19 @@ describe('database helpers', () => {
         expect(content.deleteOne).toHaveBeenCalledWith({ _id: expect.any(ObjectId) });
     });
 
+    it('counts the files a verify covers', async () => {
+        const { db, content } = createDbWithCollections();
+        content.countDocuments = vi.fn().mockResolvedValue(7);
+
+        expect(await db.countObjectsToVerify()).toBe(7);
+        expect(await db.countObjectsToVerify([2, 3])).toBe(7);
+
+        expect(content.countDocuments.mock.calls).toEqual([
+            [{ isFile: true }],
+            [{ isFile: true, $or: [{ dataVolumes: { $in: [2, 3] } }, { parityVolumes: { $in: [2, 3] } }] }]
+        ]);
+    });
+
     it('finds targeted objects by stale per-slice verification time', async () => {
         const { db, content } = createDbWithCollections();
         const startedAt = new Date('2026-06-14T00:00:00.000Z');

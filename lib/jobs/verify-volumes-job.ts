@@ -37,6 +37,8 @@ export type VerifyVolumesStatus = {
     running: boolean;
     startedAt: string | null;
     objectsVerified: number;
+    // How many the run covers. Null until they have been counted.
+    objectsTotal: number | null;
     errors: VerifyVolumesErrorSnapshot;
     concurrency: number;
     scope: 'full' | 'targeted';
@@ -177,6 +179,7 @@ export class VerifyVolumesJob {
     private blockedByRebalance = false;
     private progress = {
         objectsVerified: 0,
+        objectsTotal: null as number | null,
         errors: {
             total: 0,
             volumes: {} as Record<string, number>
@@ -234,8 +237,11 @@ export class VerifyVolumesJob {
                 trigger: options?.trigger ?? { source: 'manual' }
             });
             // Persisted above, so the request is not lost — the rebalance resumes it when it finishes.
-            if (this.deferForRebalance(requestedFilter, requestedMode))
+            if (this.deferForRebalance(requestedFilter, requestedMode)) {
+                // Until it starts, the status would show the previous run's progress as this one's.
+                this.progress = { objectsVerified: 0, objectsTotal: null, errors: { total: 0, volumes: {} } };
                 return { startedAt, accepted: true, deferred: true };
+            }
             this.launch(startedAt, false, requestedFilter, 0, null, requestedMode);
             return { startedAt, accepted: true };
         }
@@ -431,11 +437,14 @@ export class VerifyVolumesJob {
 
     getStatus(): VerifyVolumesStatus {
         const waiting = !this.isRunning() && this.waitingForRebalance;
+        const { objectsVerified, objectsTotal } = this.progress;
         const volumeIds = Array.from((waiting ? this.queuedRun.volumeIds : this.volumeFilter) ?? []).sort((a, b) => a - b);
         return {
             running: this.isRunning(),
             startedAt: this.startedAt,
-            objectsVerified: this.progress.objectsVerified,
+            objectsVerified,
+            // Files stored since the count was taken are verified too.
+            objectsTotal: objectsTotal === null ? null : Math.max(objectsTotal, objectsVerified),
             errors: this.progress.errors,
             concurrency: this.currentConcurrency,
             scope: volumeIds.length ? 'targeted' : 'full',
@@ -463,7 +472,9 @@ export class VerifyVolumesJob {
         const run: ActiveRun = { token: ++this.runToken, cancelled: false, coordinator: new VolumeReadCoordinator(), cursorId, mode };
         this.activeRun = run;
         this.progress.objectsVerified = initialObjectsVerified;
+        this.progress.objectsTotal = null;
         this.progress.errors = { total: 0, volumes: {} };
+        void this.countTotal(run);
         this.startProgressLogger();
         this.running = this.execute(run, startedAt, isResume, concurrency)
             .catch(err => {
@@ -503,6 +514,18 @@ export class VerifyVolumesJob {
         catch (err) {
             this.log.error('failed to restore verify progress for %s', startedAt, err);
             return 0;
+        }
+    }
+
+    // Runs alongside the verify, which does not need it.
+    private async countTotal(run: ActiveRun): Promise<void> {
+        try {
+            const total = await this.deps.database.countObjectsToVerify(this.isTargetedRun ? this.getVerifiableVolumeIds() : undefined);
+            if (this.activeRun === run)
+                this.progress.objectsTotal = total;
+        }
+        catch (err) {
+            this.log.error('failed to count the objects to verify', err);
         }
     }
 
@@ -1052,8 +1075,8 @@ export class VerifyVolumesJob {
         if (this.progressLogger)
             return;
         this.progressLogger = setInterval(() => {
-            const { objectsVerified, errors } = this.progress;
-            let message = `verified:${objectsVerified} errors:${errors.total}`;
+            const { objectsVerified, objectsTotal, errors } = this.progress;
+            let message = `verified:${objectsVerified}${objectsTotal === null ? '' : `/${objectsTotal}`} errors:${errors.total}`;
             const entries = Object.entries(errors.volumes).sort((a, b) => Number(a[0]) - Number(b[0]));
             for (const [volumeId, count] of entries)
                 message += ` [vol-${volumeId}]:${count}`;

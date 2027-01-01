@@ -325,6 +325,16 @@ export class ContentRepository {
         return this.collection.countDocuments(query);
     }
 
+    // How many files a verify of these volumes covers, or of the whole fleet when none are given.
+    async countObjectsToVerify(volumeIds?: number[]): Promise<number> {
+        if (!volumeIds)
+            return this.collection.countDocuments({ isFile: true });
+        return this.collection.countDocuments({
+            isFile: true,
+            $or: [{ dataVolumes: { $in: volumeIds } }, { parityVolumes: { $in: volumeIds } }]
+        });
+    }
+
     async updateObjectVerificationState(
         id: ObjectIdentifier,
         updates: ObjectVerificationStateUpdate
