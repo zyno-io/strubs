@@ -272,6 +272,21 @@ curl -s --unix-socket /run/strubs/admin.sock localhost/\$/verify-runs | jq
 
 A scrub runs automatically every 90 days by default. **Use `full`.** A light verify will happily tell you every slice is present and correctly labelled while your parity is worthless — only a full pass recomputes parity and compares it. See [Data integrity](data-integrity.md).
 
+In the UI, right-click a drive (or use its ⋮ button) and choose **Verify This Drive**.
+
+**A verify never reads a drive that is marked unhealthy.** To check one and put it back in use:
+
+1. **Mark Healthy** in the same menu. This also sets it read-only, so it takes no new data yet.
+2. **Verify This Drive**, and wait for a clean result.
+3. **Clear Read-Only**. Repairs that were waiting for the drive start right away. If it still has too many faults at the next health check, or SMART reports it failing, it is degraded again.
+
+From the command line, step 1 is:
+
+```bash
+curl -X PUT --unix-socket /run/strubs/admin.sock localhost/\$/volumes/13 -H 'Content-Type: application/json' \
+     -d '{"isHealthy":true,"isReadOnly":true}'
+```
+
 If a rebalance is running, a verify request is **queued**, not rejected: the response carries `deferred: true` and it starts when the rebalance finishes. The UI shows it as *Waiting for rebalance*.
 
 `/$/verify-volumes` only ever shows the run in flight right now. `/$/verify-runs` is the durable history: one record per run (`scheduled`, `manual`, or `syslog-watcher`-triggered), with the `trigger` that started it — for a fault-driven run, the device, the signal kind (`pending`/`ioerror`), and the kernel/smartd detail line that armed it — plus `status` (`running`/`completed`/`stopped`) and its error totals once finished. This is what to check when a targeted verify is running and the question is "why."

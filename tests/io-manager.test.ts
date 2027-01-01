@@ -290,5 +290,15 @@ describe('IOManager', () => {
 
         expect(repairWakeMock).toHaveBeenCalledWith('volume 1 registered');
         expect(repairWakeMock).toHaveBeenCalledWith('volume 1 availability changed');
+
+        // Becoming writable again counts: repairs blocked on this volume can run now.
+        for (const changes of [{ isHealthy: true, isReadOnly: true }, { isReadOnly: false }]) {
+            repairWakeMock.mockClear();
+            await manager.updateVolumeFlags(1, changes);
+            expect(repairWakeMock).toHaveBeenCalledTimes(1);
+        }
+        repairWakeMock.mockClear();
+        await manager.updateVolumeFlags(1, { isReadOnly: true });
+        expect(repairWakeMock).not.toHaveBeenCalled();
     });
 });

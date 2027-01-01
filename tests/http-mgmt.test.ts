@@ -34,6 +34,7 @@ const buildSliceIndexMock = vi.fn(async () => new Map());
 // flag would otherwise have it scan an empty directory on the root filesystem and call the disk clean.
 const readProcMountsMock = vi.fn(async () => new Map<string, string>());
 const verifyVolumesJobMock = {
+    getSkippedVolumes: vi.fn((): Array<{ volumeId: number; reason: string }> => []),
     start: vi.fn(),
     stop: vi.fn(),
     getStatus: vi.fn()
@@ -260,6 +261,7 @@ beforeEach(() => {
     databaseListVerifyRunsMock.mockReset();
     deviceProvisionerProvisionMock.mockReset();
     verifyVolumesJobMock.start.mockReset();
+    verifyVolumesJobMock.getSkippedVolumes.mockReset().mockReturnValue([]);
     verifyVolumesJobMock.stop.mockReset();
     verifyVolumesJobMock.getStatus.mockReset();
     verifyFileJobMock.verify.mockReset();
@@ -1197,6 +1199,24 @@ describe('HttpMgmt.handle', () => {
         await expect(HttpMgmt.handle(18, createRequest('POST', '/$/verify-volumes', { volumeIds: ['bad'] }), nullResponse))
             .rejects.toBeInstanceOf(HttpBadRequestError);
         expect(verifyVolumesJobMock.start).not.toHaveBeenCalled();
+    });
+
+    it('refuses a targeted verify when every requested volume would be skipped', async () => {
+        verifyVolumesJobMock.getSkippedVolumes.mockReturnValue([{ volumeId: 56, reason: 'unhealthy' }]);
+        await expect(HttpMgmt.handle(19, createRequest('POST', '/$/verify-volumes', { volumeIds: [56] }), nullResponse))
+            .rejects.toThrow('nothing to verify: volume 56 is marked unhealthy (mark it healthy first)');
+        expect(verifyVolumesJobMock.start).not.toHaveBeenCalled();
+    });
+
+    it('starts a partly skippable verify and reports what it skips', async () => {
+        verifyVolumesJobMock.getSkippedVolumes.mockReturnValue([{ volumeId: 56, reason: 'unhealthy' }]);
+        verifyVolumesJobMock.start.mockResolvedValue({ startedAt: '2024-01-02T00:00:00.000Z', accepted: true });
+        const response = await HttpMgmt.handle(20, createRequest('POST', '/$/verify-volumes', { volumeIds: [40, 56] }), nullResponse);
+        expect(response).toEqual({
+            startedAt: '2024-01-02T00:00:00.000Z',
+            accepted: true,
+            skipped: [{ volumeId: 56, reason: 'unhealthy' }]
+        });
     });
 
     it('stops the verify job via DELETE', async () => {

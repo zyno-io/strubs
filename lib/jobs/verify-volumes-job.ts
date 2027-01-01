@@ -47,6 +47,12 @@ export type VerifyVolumesStatus = {
     waitingFor: 'rebalance' | null;
 };
 
+// A volume this job will not read, and why.
+export type VerifySkippedVolume = {
+    volumeId: number;
+    reason: 'unknown' | 'deleted' | 'disabled' | 'offline' | 'unhealthy';
+};
+
 type VerifyVolumesObjectResult = {
     checksumErrors: number;
     totalErrors: number;
@@ -373,6 +379,31 @@ export class VerifyVolumesJob {
                 resolve(true);
             });
         });
+    }
+
+    // The requested volumes (or, with no filter, the fleet's) that a verify would pass over. A targeted run on
+    // only these finds nothing to read and "completes" with zero errors, which reads as a clean bill of health.
+    getSkippedVolumes(volumeIds: number[] | null): VerifySkippedVolume[] {
+        const skipped: VerifySkippedVolume[] = [];
+        for (const volumeId of volumeIds ?? this.deps.ioManager.getVolumeEntries().map(([id]) => id)) {
+            const reason = this.skipReason(this.deps.ioManager.getVolume(volumeId) as Volume | undefined);
+            // Deleted and disabled volumes are only news to someone who asked for them by id.
+            if (reason === null || (volumeIds === null && (reason === 'deleted' || reason === 'disabled')))
+                continue;
+            skipped.push({ volumeId, reason });
+        }
+        return skipped;
+    }
+
+    private skipReason(volume: Volume | undefined): VerifySkippedVolume['reason'] | null {
+        if (!volume)
+            return 'unknown';
+        if (volume.isReadable === false) {
+            if (volume.isDeleted)
+                return 'deleted';
+            return volume.isEnabled ? 'offline' : 'disabled';
+        }
+        return volume.isHealthy === false ? 'unhealthy' : null;
     }
 
     isRunning(): boolean {
@@ -829,7 +860,7 @@ export class VerifyVolumesJob {
         // isHealthy=false (and read-only); skip those here.
         if (typeof volumeId === 'number') {
             const volume = this.deps.ioManager.getVolume(volumeId) as Volume | undefined;
-            if (volume && (volume.isReadable === false || volume.isHealthy === false))
+            if (volume && this.skipReason(volume) !== null)
                 return false;
         }
         if (!this.volumeFilter)
@@ -846,9 +877,7 @@ export class VerifyVolumesJob {
         const verifiable = new Set<number>();
         for (const id of sourceIds) {
             const volume = this.deps.ioManager.getVolume(id) as Volume | undefined;
-            if (!volume)
-                continue;
-            if (volume.isReadable === false || volume.isHealthy === false)
+            if (this.skipReason(volume) !== null)
                 continue;
             verifiable.add(id);
         }
