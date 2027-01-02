@@ -572,8 +572,9 @@ export class VerifyVolumesJob {
                     try {
                         const result = await this.verifyObject(run, record, startedAtDate, lane);
                         if (!result) {
+                            // The rest of the batch sees this and returns. Don't clear the queue instead: the
+                            // promises of cleared tasks never settle, and the run waits for all of them.
                             interrupted = true;
-                            queue.clear();
                             return;
                         }
                         checksumErrors += result.checksumErrors;
