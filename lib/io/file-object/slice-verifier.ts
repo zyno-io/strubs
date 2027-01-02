@@ -8,6 +8,8 @@ export type VerifyMode = 'light' | 'full';
 
 type FileObjectSliceVerifierDeps = {
     readDelayMs: number;
+    // How many chunks to read between pauses.
+    readsPerPause: number;
     sleep: (ms: number) => Promise<void>;
     // 'full' (default) reads and checksums every chunk; 'light' only opens the
     // slice (existence + 48-byte header validation) and skips the chunk reads.
@@ -18,6 +20,7 @@ type FileObjectSliceVerifierDeps = {
 
 const defaultDeps: FileObjectSliceVerifierDeps = {
     readDelayMs: config.verifyReadDelayMs,
+    readsPerPause: 1,
     sleep: (ms: number) => new Promise(resolve => {
         const timer = setTimeout(resolve, ms);
         timer.unref?.();
@@ -129,7 +132,7 @@ export class FileObjectSliceVerifier extends Base {
         slice.seekToHead();
         let readCount = 0;
         const readNext = async () => {
-            if (readCount > 0)
+            if (readCount > 0 && readCount % this.deps.readsPerPause === 0)
                 await this.delayBetweenReads();
             await this.readAndTrack(sliceIndex, slice);
             readCount++;

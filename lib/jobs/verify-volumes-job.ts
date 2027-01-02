@@ -63,13 +63,17 @@ type VerifyVolumesObjectResult = {
 
 type VerifyStartResult = { startedAt: string; accepted: boolean; deferred?: boolean };
 
+// Pausing after every 16 KB chunk left a run waiting about 80% of the time. Normal reads and writes do not rely on
+// the pause: each chunk read already waits for them to finish with the drive.
+const READS_PER_PAUSE = 4;
+
 const defaultDeps: VerifyVolumesJobDeps = {
     database,
     runtimeConfig,
     fileObjectService,
     ioManager,
     createLogger,
-    createSliceVerifier: (object: FileObject, mode: VerifyMode) => new FileObjectSliceVerifier(object, { mode }),
+    createSliceVerifier: (object: FileObject, mode: VerifyMode) => new FileObjectSliceVerifier(object, { mode, readsPerPause: READS_PER_PAUSE }),
     remediationService
 };
 
