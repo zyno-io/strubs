@@ -9,6 +9,7 @@ vi.mock('../lib/io/file-object/slice-verifier', () => ({
 }));
 
 import { VerifyVolumesJob } from '../lib/jobs/verify-volumes-job';
+import { FileObjectSliceVerifier } from '../lib/io/file-object/slice-verifier';
 
 const createLoggerFactory = () => {
     const loggerInstance = Object.assign(vi.fn(), { error: vi.fn() });
@@ -768,6 +769,16 @@ describe('VerifyVolumesJob', () => {
             await job.start({ volumeIds: [2] });
             expect(job.getStatus()).toMatchObject({ waiting: true, objectsVerified: 0, objectsTotal: null });
         });
+    });
+
+    it('pauses after every four chunks rather than every one', () => {
+        const { createSliceVerifier: _unused, ...deps } = createDeps();
+        const job = new VerifyVolumesJob(deps);
+        const object = {} as any;
+
+        (job as any).deps.createSliceVerifier(object, 'full');
+
+        expect(FileObjectSliceVerifier).toHaveBeenCalledWith(object, { mode: 'full', readsPerPause: 4 });
     });
 
     it('limits verification to the specified volume ids', async () => {

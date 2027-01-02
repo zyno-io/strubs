@@ -81,6 +81,29 @@ describe('FileObjectSliceVerifier', () => {
         getPriority: () => 'low'
     } as unknown as FileObject);
 
+    it('can read several chunks between pauses', async () => {
+        const events: string[] = [];
+        const slice = {
+            seekToHead: vi.fn(),
+            readChunk: vi.fn(async () => {
+                events.push('read');
+                return Buffer.alloc(4);
+            })
+        };
+        const verifier = new FileObjectSliceVerifier(createFileObject(), {
+            readDelayMs: 7,
+            readsPerPause: 3,
+            sleep: async () => {
+                events.push('sleep');
+            }
+        });
+        (verifier as any)._configureInternals();
+
+        await (verifier as any).verifyOpenSlice(0, slice);
+
+        expect(events).toEqual(['read', 'read', 'read', 'sleep', 'read']);
+    });
+
     it('light mode opens the slice (header check) but skips chunk reads', async () => {
         const slice = {
             open: vi.fn().mockResolvedValue(undefined),
