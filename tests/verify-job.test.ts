@@ -676,6 +676,38 @@ describe('VerifyVolumesJob', () => {
         expect(deps.runtimeConfig.delete.mock.calls.map(call => call[0])).toEqual(expect.arrayContaining(['verifyStartedAt', 'verifyVolumeIds', 'verifyCursorId']));
     });
 
+    it('stops promptly when most of a batch is still queued', async () => {
+        const deps = createDeps();
+        deps.runtimeConfig.get.mockResolvedValue(null);
+        const records = Array.from({ length: 10 }, (_, index) => ({ id: `obj-${index}`, size: 1, dataVolumes: [1], parityVolumes: [] }));
+        deps.database.findObjectsNeedingVerification.mockResolvedValueOnce(records).mockResolvedValue([]);
+        deps.fileObjectService.load.mockResolvedValue({} as any);
+        let finishRead!: () => void;
+        const reading = new Promise<void>(resolve => {
+            deps.createSliceVerifier.mockReturnValue({
+                verifySlice: vi.fn(() => {
+                    resolve();
+                    return new Promise<void>(done => { finishRead = done; });
+                })
+            });
+        });
+        const job = new VerifyVolumesJob(deps);
+        await job.start();
+        await reading;
+
+        const stopped = job.stop({ preserveState: true });
+        finishRead();
+        await stopped;
+
+        expect(job.isRunning()).toBe(false);
+        expect(deps.createLogger.mock.results[0].value.error).not.toHaveBeenCalled();
+        // The files that had not started were left alone, and the run can pick up from them.
+        expect(deps.fileObjectService.load.mock.calls.length).toBeLessThan(records.length);
+        expect(deps.database.updateObjectVerificationState).not.toHaveBeenCalled();
+        expect(deps.runtimeConfig.set).not.toHaveBeenCalledWith('verifyCursorId', expect.anything());
+        expect(deps.runtimeConfig.delete).not.toHaveBeenCalledWith('verifyStartedAt');
+    });
+
     it('restores progress when resuming a pending job', async () => {
         const deps = createDeps();
         const startedAt = '2024-02-01T00:00:00.000Z';
